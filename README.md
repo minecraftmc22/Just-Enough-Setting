@@ -29,9 +29,10 @@ Folia 播放器的模组（mod id `just-enough-setting`）。把系统媒体（W
 | [`v1.4.1/`](v1.4.1) | 1.4.1 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
 | [`v1.5.0/`](v1.5.0) | 1.5.0 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
 | [`v1.6.0/`](v1.6.0) | 1.6.0 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
+| [`v1.6.1/`](v1.6.1) | 1.6.1 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
 
 「归档日期」取自本机备份目录的时间戳，不是发布日期。每个版本对应一个同名的 git 标签（`v1.1.0` … `v1.2.4`），
-标签指向「加入该版本」的那次提交（`v1.1.0` … `v1.6.0`）。
+标签指向「加入该版本」的那次提交（`v1.1.0` … `v1.6.1`）。
 
 ## 各个版本
 
@@ -186,6 +187,25 @@ v2 码的 sha256 黄金样本，防止再退回去。
 相对 1.5.0 改动的文件：`mod.json`、`client.mjs`、`lib/compose.mjs`、`lib/config.mjs`、
 `lib/controller.mjs`、`lib/i18n.mjs`、`lib/remote-bridge.mjs`、`ui/panel.mjs`。
 `preview.png` 换成 1.6.0 徽标（版式与截图未动），`remote/` 与 `steam/` 未变。
+
+### v1.6.1 — 手机能看播放列表，歌词带译文
+
+这一版是给手机端补的两件事，协议都向前兼容（旧手机连新版只是看不到新东西）：
+
+- 新增 `remote.queue` 推送：手机发 `{type:"queue"}` 要队列，电脑端读 `folium.playback.getQueue()`
+  后回一条 `kind=queue`（`items[{i,t,a,r}]`、`length`、`currentIndex`、`queueKind`、`version`，
+  最多 500 条）。队列变了（`playback.queueChanged`）或换歌时自动重推，手机不用轮询。
+- 新增 `playItem` 命令：点播放列表里的一行 → `playQueueItem(index, ref)`。带上 `ref` 是为了让宿主
+  先核对那个位置上还是不是这首歌，队列刚被别处改过就什么都不做，免得点 A 播成 B。
+- 歌词行多了 `translation` 字段（复用 `compose.mjs` 的 `lineTranslation`，与 SMTC 的「翻译」片段
+  同一份来源）。手机上的「显示翻译」开关只是显示/隐藏，不用再向电脑要一次。
+
+顺带修一个一直存在的写法问题：事件订阅写成 `unsubs.push(...).filter(Boolean)`，而 `push` 返回的是
+新长度（number），`.filter` 必抛 `TypeError`，于是每次启动都会记一条「could not subscribe to events」，
+看着像订阅没成功。改成先 `filter` 再 `push(...offs)`。
+
+相对 1.6.0 改动的文件：`mod.json`、`lib/config.mjs`、`lib/remote-bridge.mjs`、`index.cjs`、
+`remote/server.cjs`。`preview.png`、`client.mjs`、`ui/`、`steam/` 未变。
 
 ## 许可证
 
