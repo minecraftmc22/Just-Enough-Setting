@@ -27,9 +27,10 @@ Folia 播放器的模组（mod id `just-enough-setting`）。把系统媒体（W
 | [`v1.3.0/`](v1.3.0) | 1.3.0 | 2026-11-12 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` | `index.cjs` + 客户端 | 38 | 9.1 MB |
 | [`v1.3.1/`](v1.3.1) | 1.3.1 | 2026-11-12 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` | `index.cjs` + 客户端 | 38 | 9.1 MB |
 | [`v1.4.1/`](v1.4.1) | 1.4.1 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
+| [`v1.5.0/`](v1.5.0) | 1.5.0 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
 
 「归档日期」取自本机备份目录的时间戳，不是发布日期。每个版本对应一个同名的 git 标签（`v1.1.0` … `v1.2.4`），
-标签指向「加入该版本」的那次提交（`v1.1.0` … `v1.4.1`）。
+标签指向「加入该版本」的那次提交（`v1.1.0` … `v1.5.0`）。
 
 ## 各个版本
 
@@ -108,7 +109,7 @@ Folia 自己的界面状态，不是它给模组的接口。
 
 ### v1.4.1 — 手机遥控
 
-在局域网里起一个遥控服务：电脑端的面板多出「SMTC 设置 · 手机遥控」整页，打开服务后显示二维码，手机 App
+在局域网里起一个遥控服务：电脑端的面板多出一个整页（1.5.0 起统一叫「JES」），打开服务后显示二维码，手机 App
 （[`folia-remote`](https://github.com/minecraftmc22/folia-remote)）扫码配对，就能播放/暂停、切歌、拖进度条，
 并看到封面、歌曲信息与滚动歌词。
 
@@ -136,6 +137,32 @@ Folia 自己的界面状态，不是它给模组的接口。
 都会拒识——现象就是手机怎么扫都配不上。1.4.1 修正了位序与两处摆放位置，并在开发仓库的冒烟测试里加了
 v2 码的 sha256 黄金样本，防止再退回去。
 
+### v1.5.0 — 整页改名「JES」，手机端能改电脑的配置
+
+两件事：
+
+1. **改名**。设置分区、首页整页与相关命令原来叫「SMTC 设置」「SMTC 设置 · 手机遥控」，
+   现在统一叫 **JES**（模组名 Just Enough Setting 的缩写）。界面内容不变，只是入口名字短了。
+2. **手机能改 SMTC 配置**。手机端的「SMTC 设置」页现在真的在改电脑：读 `GET /api/settings`
+   拿到当前编排与选项，改完点「应用」再 `POST` 回电脑端，由宿主的设置层校验落盘，然后回推一份
+   归一化后的配置——所以手机上看到的永远是电脑端的真值（包括被夹到区间的手动延迟）。
+   能改的东西：三个开关（启用/发送封面/自定义标签页标题）、歌词延迟模式与 ±3 秒滑杆、
+   五个目标各自的片段顺序与增删，以及连接符/自定义文本/进度模板里的文字。
+
+配套的协议变化：
+
+- `/api/settings`（GET/POST）只在带 token 时可用；补丁只提交改动过的部分，空补丁返回 400。
+- 撤销设备时服务端先发一帧 `{"kind":"revoked","reason":"revoked-by-host"}` 再断开；手机据此
+  清掉本地配对回配对页，而不是无限重连一个永远 401 的服务。没带有效 token 的连接同样会收到
+  `{"kind":"revoked","reason":"unauthorized"}`。
+- 新增 `POST /api/unpair`：手机在设置里删掉这台电脑时，顺手把自己从电脑的设备表里删掉。
+- 设备记录多了 `ip`（只用于面板显示「哪台设备」，不参与鉴权）；设备表上限 8 台，满了先淘汰
+  最久没联系的那条。
+
+相对 1.4.1 改动的文件：`mod.json`、`client.mjs`、`index.cjs`、`lib/config.mjs`、`lib/i18n.mjs`、
+`lib/remote-bridge.mjs`、`remote/pairing.cjs`、`remote/server.cjs`、`ui/remote-section.mjs`。
+`preview.png`、`steam/` 与其余界面文件未变。
+
 ## 许可证
 
 本仓库与全部版本目录均为 **AGPL-3.0**（[`LICENSE`](LICENSE) 是 FSF 的原文，未作改动）。
@@ -154,7 +181,7 @@ Steam 连接器里捆了第三方代码，各自的许可证**没有**被 AGPL �
 ## 图标与市场介绍图
 
 - `assets/icon.png`（1024×1024，圆角透明）与 `assets/icon.svg`（矢量原件，任意尺寸重出都清晰）。
-- `v1.4.1/preview.png`：当前这版市场卡片图，1280×720，548 KB。`mod.json` 里的 `preview` 指向它；宿主只校验
+- `v1.4.1/preview.png`、`v1.5.0/preview.png`：当前这版市场卡片图，1280×720，548 KB。`mod.json` 里的 `preview` 指向它；宿主只校验
   路径与扩展名，推荐尺寸与 1 MB 上限来自 folium-compound 的提交要求。
 - `v1.3.1/preview.png`：上一版（543 KB），同一套版式，徽标与说明文字还是 1.3.1 的。
 - `v1.2.4/preview.png`：更早一代（175 KB），用面板 DOM 拼的，界面对不上真机，已被替换。
@@ -186,7 +213,7 @@ Steam 连接器里捆了第三方代码，各自的许可证**没有**被 AGPL �
 1. 选一个版本目录，把**目录里的内容**（`mod.json` 及其同级文件与子目录）整个复制到
    `%APPDATA%\Folia\mods\Just-Enough-Setting\`。目录名可以随意，宿主按 `mod.json` 的 `id` 识别模组。
 2. 重启 Folia。首次启用会显示内容摘要并要求你确认信任这个模组。
-3. 在模组面板里打开「SMTC 设置」分区调片段编排；1.4.x 的手机遥控在「SMTC 设置 · 手机遥控」整页里开。
+3. 在模组面板里打开「JES」分区调片段编排；手机遥控在同一个「JES」整页里开。
 
 同一个 `id` 只能装一份，装新版本前先把旧目录移走或改名。Steam 相关设置需要 `filesystem.data` 权限，若清单
 里声明了但宿主没给，模组会退回「这次会话内有效」的凭据。手机遥控的控制按钮需要 `playback.control` 权限：
@@ -223,7 +250,7 @@ cd .. && node .steam-bundle/build.mjs      # 缺省指向 v1.3.1/
 
 ## 说明
 
-- `v1.4.1/` 同样没有 `README.md`，理由同上：模组目录里那份是 Folia 自己的《模组包规范》，不属于本模组。
+- `v1.4.1/`、`v1.5.0/` 同样没有 `README.md`，理由同上：模组目录里那份是 Folia 自己的《模组包规范》，不属于本模组。
 
 - `v1.2.3/` 里的 `steam/node_modules/lzma` 是运行时依赖，不是误提交的依赖树。`v1.2.4/` 起改放
   `steam/deps/lzma`：folium-compound 的导入脚本会跳过任何一层叫 `node_modules` 的目录
