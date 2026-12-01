@@ -32,8 +32,9 @@ Folia 播放器的模组（mod id `just-enough-setting`）。把系统媒体（W
 | [`v1.6.1/`](v1.6.1) | 1.6.1 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
 | [`v1.6.2/`](v1.6.2) | 1.6.2 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 45 | 9.2 MB |
 | [`v1.6.3/`](v1.6.3) | 1.6.3 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 45 | 9.2 MB |
+| [`v1.6.4/`](v1.6.4) | 1.6.4 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 47 | 9.3 MB |
 
-「归档日期」取自本机备份目录的时间戳，不是发布日期。每个版本对应一个同名的 git 标签（`v1.1.0` … `v1.6.3`），
+「归档日期」取自本机备份目录的时间戳，不是发布日期。每个版本对应一个同名的 git 标签（`v1.1.0` … `v1.6.4`），
 标签指向「加入该版本」的那次提交。
 
 ## 各个版本
@@ -259,6 +260,35 @@ v2 码的 sha256 黄金样本，防止再退回去。
 相对 1.6.2 改动的文件：`mod.json`（版本 + 描述）、`lib/config.mjs`（`MOD_VERSION`）、
 `lib/remote-bridge.mjs`、`index.cjs`（`remote.window` 的 rpc）、`remote/server.cjs`（窗口快照）。
 另外 `dev/folium/mod-checks/just-enough-setting.window.mjs` 是这一版的检查（8 项，见开发仓库）。
+
+### v1.6.4 — 开关记住、端口即时生效、能被手机自动发现
+
+这一版修掉的是「每次都要重来一遍」的那些事，另外给整页加了目录。
+
+- **遥控开关持久化**：总开关写进本机配置（`api.storage` 的 `remote.enabled.v1`），重启 Folia 直接按上次的状态
+  继续监听。`api.storage` 只有异步 `get`，所以 `Pairing` 多了一个 `ready` Promise：主进程等它完成才知道
+  「上次是开着的」，所有读开关 / 设备表的 rpc 也先等它，面板不会先闪一下「关着、零台设备」。
+  渲染侧的采集桥另有兜底——挂好监听后主动问一次 `remote.status`，因为自动启动时那条 `remote.active`
+  通知往往比渲染进程的监听还早。
+- **改端口真的生效**：以前 `remote.setPort` 只 `stop()` 不 `start()`，界面上的开关还亮着、实际已经没有监听
+  （手机直接连不上）。现在按新端口原地重启，失败把错误回给面板。
+- **端口输入框不再被轮询吃掉**：整页在宿主的 Shadow DOM 里，`document.activeElement` 拿到的是宿主元素而不是
+  input，于是 1.5 秒一次的轮询每次都判定「没在输入」，刚敲一个字就被 `setValue` 改回去。改用
+  `getRootNode().activeElement`，并且用户改过（dirty）就不覆盖，失焦后回到真值。
+- **局域网自动发现**（`remote/discovery.cjs`，新文件）：服务起来后额外监一个 UDP 47823，收到手机发来的
+  `{"folia":"remote.discover"}` 就回一条 announce（主机名、地址、端口、模组版本、已配对台数）。
+  只回给发信人、不做主动广播；announce 里没有任何 token 或配对码——发现只解决「在哪儿」，配对仍要码。
+  绑定失败（端口被占、防火墙拦了）只记日志并如实显示在面板上，不影响 HTTP 服务。
+  多网卡时按请求方网段挑地址，免得回了虚拟网卡的地址让手机连不上。
+- **整页分类栏**（`ui/category-bar.mjs`，新文件）：顶部一条吸顶导航（遥控 / 选项 / 编排 / Steam / 其他），
+  点一下滚到那一组，滚动时按各区块的真实位置换高亮。刻意不做「只显示选中的那一组」——设置页藏起来的开关
+  会让人以为设置丢了。
+
+相对 1.6.3 改动的文件：`mod.json`、`lib/config.mjs`、`lib/i18n.mjs`、`index.cjs`、
+`remote/pairing.cjs`、`remote/server.cjs`、`ui/panel.mjs`、`ui/remote-section.mjs`；
+新增 `remote/discovery.cjs`、`ui/category-bar.mjs`。
+`client.mjs` 也改了一处（启动后主动拉一次 `remote.status`），`lib/remote-bridge.mjs`、`steam/`、
+`preview.png` 未变。
 
 ## 许可证
 
