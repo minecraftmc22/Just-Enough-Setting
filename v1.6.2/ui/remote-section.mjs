@@ -70,7 +70,7 @@ export const createRemoteSection = ({ folium, t, toast }) => {
     onClick: async () => {
       const uri = pairUri(status);
       if (!uri) return;
-      const copied = await copyText(uri, copyButton.root);
+      const copied = await copyText(uri, copyButton);
       toast(copied ? t('message.copied') : t('message.copyFailed'), copied ? 'success' : 'error');
     },
   });
@@ -78,7 +78,7 @@ export const createRemoteSection = ({ folium, t, toast }) => {
   const altText = el('div', { fontSize: '11px', opacity: TOKENS.muted, wordBreak: 'break-all' }, '');
   const addressRow = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' },
     el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('remote.addressHint')),
-    el('div', { display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }, addressText, copyButton.root),
+    el('div', { display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }, addressText, copyButton),
     altText);
 
   // ---- 二维码 + 配对码 ----
@@ -114,7 +114,7 @@ export const createRemoteSection = ({ folium, t, toast }) => {
   });
   const codeWrap = el('div', { display: 'flex', flexDirection: 'column', gap: '6px' },
     el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('remote.codeHint')),
-    codeText, expireText, refreshButton.root);
+    codeText, expireText, refreshButton);
 
   const pairRow = el('div', { display: 'flex', flexWrap: 'wrap', gap: '18px', alignItems: 'flex-start' },
     qrWrap, codeWrap);
@@ -137,7 +137,7 @@ export const createRemoteSection = ({ folium, t, toast }) => {
     },
   });
   const portRow = el('div', { display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'flex-end' },
-    portInput.root, setPortButton.root);
+    portInput.root, setPortButton);
 
   // ---- 设备列表 ----
   // 行由 devices.mjs 按 tokenHash 复用：这里每 1.5 秒刷一次状态，重建的话「移除 → 确认移除」
@@ -147,12 +147,22 @@ export const createRemoteSection = ({ folium, t, toast }) => {
     toast,
     onRevoke: async (tokenHash) => {
       const result = await rpc('remote.revoke', tokenHash);
-      if (result?.status) devices.render(result.status.devices);
+      // 删完立刻按新表重画（含标题上的数量），不等下一轮轮询。
+      if (result?.status) renderDeviceList(result.status.devices);
       return Boolean(result?.ok);
     },
   });
   const deviceBlock = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' }, devices.root, devices.empty);
   const devicesTitle = el('div', { fontSize: '12px', fontWeight: '600', marginTop: '6px' }, t('remote.devices'));
+
+  /** 画设备表 + 标题：删掉最后一台时不用往下扫列表才知道是不是空了。 */
+  function renderDeviceList(list) {
+    const rows = Array.isArray(list) ? list : [];
+    devices.render(rows);
+    setText(devicesTitle, rows.length
+      ? `${t('remote.devices')} · ${t('remote.deviceCount', { n: rows.length })}`
+      : t('remote.devices'));
+  }
 
   const renderStatus = () => {
     const running = Boolean(status?.running);
@@ -204,19 +214,14 @@ export const createRemoteSection = ({ folium, t, toast }) => {
       portInput.setValue(String(status.port));
     }
     const list = Array.isArray(status?.devices) ? status.devices : [];
-    devices.render(list);
+    renderDeviceList(list);
     // 手机刚配上：面板上给一句，不然只有设备表里悄悄多一行。
     // 第一次渲染不算（那是「本来就已经配对过的」，不该冒提示）。
-    const hashes = list.map((device) => device.tokenHash);
     if (knownDevices) {
       const added = list.find((device) => !knownDevices.has(device.tokenHash));
       if (added) toast(t('remote.paired', { name: added.deviceName || added.ip || '—' }), 'success');
     }
-    knownDevices = new Set(hashes);
-    // 标题带上数量：删掉最后一台时不用往下扫列表才知道是不是空了。
-    setText(devicesTitle, list.length
-      ? `${t('remote.devices')} · ${t('remote.deviceCount', { n: list.length })}`
-      : t('remote.devices'));
+    knownDevices = new Set(list.map((device) => device.tokenHash));
   };
 
   const refresh = async () => {
