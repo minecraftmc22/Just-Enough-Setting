@@ -28,9 +28,10 @@ Folia 播放器的模组（mod id `just-enough-setting`）。把系统媒体（W
 | [`v1.3.1/`](v1.3.1) | 1.3.1 | 2026-11-12 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` | `index.cjs` + 客户端 | 38 | 9.1 MB |
 | [`v1.4.1/`](v1.4.1) | 1.4.1 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
 | [`v1.5.0/`](v1.5.0) | 1.5.0 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
+| [`v1.6.0/`](v1.6.0) | 1.6.0 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
 
 「归档日期」取自本机备份目录的时间戳，不是发布日期。每个版本对应一个同名的 git 标签（`v1.1.0` … `v1.2.4`），
-标签指向「加入该版本」的那次提交（`v1.1.0` … `v1.5.0`）。
+标签指向「加入该版本」的那次提交（`v1.1.0` … `v1.6.0`）。
 
 ## 各个版本
 
@@ -163,6 +164,29 @@ v2 码的 sha256 黄金样本，防止再退回去。
 `lib/remote-bridge.mjs`、`remote/pairing.cjs`、`remote/server.cjs`、`ui/remote-section.mjs`。
 `preview.png`、`steam/` 与其余界面文件未变。
 
+### v1.6.0 — 手机端的三行也归这套编排管
+
+这一版把「片段编排」扩到**手机自己的通知**上。以前手机 App 的通知栏/锁屏只能照抄歌名、歌手、专辑；
+现在它和系统媒体一样，由同一套片段列表决定：
+
+- 新增三个目标 `phoneTitle` / `phoneArtist` / `phoneAlbum`（面板里是「手机端（SMTC）」那一块），
+  可用片段与电脑端完全相同：歌名、歌手、专辑、歌词、翻译、逐词歌词、播放时长、自定义文本、连接符。
+- 渲染**仍然在电脑端**做：这三行随 `state` / `position` 下发（`phone: {title, artist, album}`），
+  手机只负责显示。片段引擎只有一份实现，所以面板里的预览、系统媒体上的三行、手机上看到的三行
+  出自同一条规则——不会有「手机端另写一套拼装逻辑，慢慢和电脑端走偏」的事。
+- `position` 进度包现在也带 `phone`：歌词 / 逐词 / 播放时长这类片段靠它按秒刷新。
+- 新增两个开关：`phoneEnabled`（关掉则手机用歌曲原本的三行）、`phoneArtwork`（手机通知是否显示封面）。
+- 预设只描述电脑端：应用预设不会把手机端三行的编排重置掉。
+
+顺带修一个切歌的时序问题：切歌那一刻宿主还没解析出新歌时长，`state` 里的 `duration` 是 0；
+手机把这个 0 存下来之后要等下一次全量 `state` 才恢复，表现为「点上一首/下一首后播放时长卡在 00:00，
+点一下播放/暂停又好」。现在进度包里也带 `duration`，手机端再把 `duration <= 0` 当成「这次没说」，
+同一首歌保留旧值、换歌才清零。
+
+相对 1.5.0 改动的文件：`mod.json`、`client.mjs`、`lib/compose.mjs`、`lib/config.mjs`、
+`lib/controller.mjs`、`lib/i18n.mjs`、`lib/remote-bridge.mjs`、`ui/panel.mjs`。
+`preview.png` 换成 1.6.0 徽标（版式与截图未动），`remote/` 与 `steam/` 未变。
+
 ## 许可证
 
 本仓库与全部版本目录均为 **AGPL-3.0**（[`LICENSE`](LICENSE) 是 FSF 的原文，未作改动）。
@@ -181,7 +205,7 @@ Steam 连接器里捆了第三方代码，各自的许可证**没有**被 AGPL �
 ## 图标与市场介绍图
 
 - `assets/icon.png`（1024×1024，圆角透明）与 `assets/icon.svg`（矢量原件，任意尺寸重出都清晰）。
-- `v1.4.1/preview.png`、`v1.5.0/preview.png`：当前这版市场卡片图，1280×720，548 KB。`mod.json` 里的 `preview` 指向它；宿主只校验
+- `v1.4.1/preview.png`、`v1.5.0/preview.png`、`v1.6.0/preview.png`：当前这版市场卡片图，1280×720，548 KB。`mod.json` 里的 `preview` 指向它；宿主只校验
   路径与扩展名，推荐尺寸与 1 MB 上限来自 folium-compound 的提交要求。
 - `v1.3.1/preview.png`：上一版（543 KB），同一套版式，徽标与说明文字还是 1.3.1 的。
 - `v1.2.4/preview.png`：更早一代（175 KB），用面板 DOM 拼的，界面对不上真机，已被替换。
@@ -250,7 +274,7 @@ cd .. && node .steam-bundle/build.mjs      # 缺省指向 v1.3.1/
 
 ## 说明
 
-- `v1.4.1/`、`v1.5.0/` 同样没有 `README.md`，理由同上：模组目录里那份是 Folia 自己的《模组包规范》，不属于本模组。
+- `v1.4.1/`、`v1.5.0/`、`v1.6.0/` 同样没有 `README.md`，理由同上：模组目录里那份是 Folia 自己的《模组包规范》，不属于本模组。
 
 - `v1.2.3/` 里的 `steam/node_modules/lzma` 是运行时依赖，不是误提交的依赖树。`v1.2.4/` 起改放
   `steam/deps/lzma`：folium-compound 的导入脚本会跳过任何一层叫 `node_modules` 的目录
