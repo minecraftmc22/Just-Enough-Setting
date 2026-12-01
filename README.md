@@ -30,9 +30,10 @@ Folia 播放器的模组（mod id `just-enough-setting`）。把系统媒体（W
 | [`v1.5.0/`](v1.5.0) | 1.5.0 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
 | [`v1.6.0/`](v1.6.0) | 1.6.0 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
 | [`v1.6.1/`](v1.6.1) | 1.6.1 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
+| [`v1.6.2/`](v1.6.2) | 1.6.2 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 45 | 9.2 MB |
 
 「归档日期」取自本机备份目录的时间戳，不是发布日期。每个版本对应一个同名的 git 标签（`v1.1.0` … `v1.2.4`），
-标签指向「加入该版本」的那次提交（`v1.1.0` … `v1.6.1`）。
+标签指向「加入该版本」的那次提交（`v1.1.0` … `v1.6.2`）。
 
 ## 各个版本
 
@@ -206,6 +207,31 @@ v2 码的 sha256 黄金样本，防止再退回去。
 
 相对 1.6.0 改动的文件：`mod.json`、`lib/config.mjs`、`lib/remote-bridge.mjs`、`index.cjs`、
 `remote/server.cjs`。`preview.png`、`client.mjs`、`ui/`、`steam/` 未变。
+
+### v1.6.2 — 可以配对多台设备，也能逐台移除
+
+之前配对码是「用一次就清空」，所以配完第一台手机之后，面板上的码变成一片「—— —— ——」，
+第二台设备再扫旧码必然失败——看起来就是「配过一次就不给配了」。这一版把配对改成：
+
+- **配完自动换一张新码**（`remote/pairing.cjs`）：一张码仍然只能用一次，用过的立刻作废，
+  但面板上始终有一张能给下一台设备扫的码。手机、平板、备用机可以连着配。
+- **面板上多了「添加配对设备」按钮**（首页整页的配对码下面、设置面板的设备区块里各一个）：
+  点一下要一张新码。设置面板那个会顺带把用户送到首页整页——二维码和地址在那边。
+- **「刷新配对码」改名并挪到用户视角**：不叫「刷新」，叫「添加配对设备」，因为它就是干这个的。
+- **设备列表重写**（新文件 `ui/devices.mjs`，整页与设置面板共用）：
+  之前每次 1.5 秒轮询都 `replaceChildren`，两步确认按钮在第二次点击前就被换成新节点，
+  「移除 → 确认移除」永远点不完——这才是「删不掉设备」的真正原因。现在行按 `tokenHash` 复用，
+  只改文本；移除后立刻收行，不等下一轮轮询。
+- 设备行现在带**在线 / 离线**标记（`status.devices[].online`，由服务器按活跃 WS 连接算出），
+  「最后活跃」改成相对时间（刚刚 / 3 分钟前 / 3 天前）。
+- 设置面板第一屏也能看到并移除设备（长面板里不用为了删一台手机去找整页）。
+- 刚配上的设备会在面板上弹一句「「Pixel 7」已配对」，不用盯着列表才发现多了一行。
+- 换码接口（`remote.regenerate`）回完整 status：只回 `pairing.info()` 时设备表没有 `online`
+  字段，刚连上的那台会闪一下「离线」。
+
+相对 1.6.1 改动的文件：`mod.json`、`lib/config.mjs`（版本 + `HOME_TAB_ID`）、`lib/i18n.mjs`、
+`index.cjs`、`remote/pairing.cjs`、`remote/server.cjs`、`ui/panel.mjs`、`ui/remote-section.mjs`，
+新增 `ui/devices.mjs`。`preview.png`、`client.mjs`、`lib/remote-bridge.mjs`、`steam/` 未变。
 
 ## 许可证
 
