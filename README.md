@@ -31,9 +31,10 @@ Folia 播放器的模组（mod id `just-enough-setting`）。把系统媒体（W
 | [`v1.6.0/`](v1.6.0) | 1.6.0 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
 | [`v1.6.1/`](v1.6.1) | 1.6.1 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
 | [`v1.6.2/`](v1.6.2) | 1.6.2 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 45 | 9.2 MB |
+| [`v1.6.3/`](v1.6.3) | 1.6.3 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 45 | 9.2 MB |
 
-「归档日期」取自本机备份目录的时间戳，不是发布日期。每个版本对应一个同名的 git 标签（`v1.1.0` … `v1.2.4`），
-标签指向「加入该版本」的那次提交（`v1.1.0` … `v1.6.2`）。
+「归档日期」取自本机备份目录的时间戳，不是发布日期。每个版本对应一个同名的 git 标签（`v1.1.0` … `v1.6.3`），
+标签指向「加入该版本」的那次提交。
 
 ## 各个版本
 
@@ -236,6 +237,28 @@ v2 码的 sha256 黄金样本，防止再退回去。
 相对 1.6.1 改动的文件：`mod.json`、`lib/config.mjs`（版本 + `HOME_TAB_ID`）、`lib/i18n.mjs`、
 `index.cjs`、`remote/pairing.cjs`、`remote/server.cjs`、`ui/panel.mjs`、`ui/remote-section.mjs`，
 新增 `ui/devices.mjs`。`preview.png`、`client.mjs`、`lib/remote-bridge.mjs`、`steam/` 未变。
+
+### v1.6.3 — 手机能开关电脑端窗口的穿透与置顶
+
+手机 App 的播放控制条最右边多了「穿透」，点开之后旁边滑出「置顶」。这一版把这套东西接上：
+
+- **命令**：手机发 `{type:"window", clickThrough?, alwaysOnTop?}`，经 `remote.command` 到渲染侧执行。
+- **状态**：渲染侧回一条 `kind=window {available, clickThrough, alwaysOnTop}`，服务器单独存一份，
+  新连接进来先补一条（`server.cjs` 的 `windowSnapshot`）。
+- **必须走宿主的桥**：`lib/remote-bridge.mjs` 用 `window.electron`（preload 用 contextBridge 暴露的）
+  调 `setMainWindowClickThroughEnabled` / `setMainWindowAlwaysOnTop`，而不是自己 `require('electron')`
+  去动 `BrowserWindow`。宿主自己维护这两个开关的状态——托盘菜单的勾选、鼠标穿透时的边缘解锁热区、
+  壁纸模式下拒绝穿透、Wayland 下置顶不可用。绕过它直接改窗口，宿主那边会一直显示「没穿透」，
+  解锁热区监视器也不会启动，用户就再也点不回自己的窗口（只能重启 Folia）。
+- **只认真值**：执行完再读一次实际状态广播回去。壁纸模式拒绝穿透、Wayland 忽略置顶时，
+  手机上的按钮会自己弹回去，而不是亮着一个其实没生效的开关。
+- **跟得上别处**：订阅宿主的 `onMainWindowClickThroughChanged`（托盘也能改），另外每 3 秒读一次
+  （置顶没有变更事件），手机上的按钮不会和电脑对不上。
+- 桥不在（老宿主、浏览器里跑的 Folia）时回 `available:false`，手机端据此不渲染这两个按钮。
+
+相对 1.6.2 改动的文件：`mod.json`（版本 + 描述）、`lib/config.mjs`（`MOD_VERSION`）、
+`lib/remote-bridge.mjs`、`index.cjs`（`remote.window` 的 rpc）、`remote/server.cjs`（窗口快照）。
+另外 `dev/folium/mod-checks/just-enough-setting.window.mjs` 是这一版的检查（8 项，见开发仓库）。
 
 ## 许可证
 
