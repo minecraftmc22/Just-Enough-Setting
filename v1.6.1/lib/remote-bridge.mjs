@@ -204,7 +204,13 @@ export const createRemoteBridge = ({ folium, settings = null, getContext = null,
   const pushQueue = () => {
     if (!running || disposed) return;
     const playback = folium.playback;
-    if (typeof playback?.getQueue !== 'function') return;
+    if (typeof playback?.getQueue !== 'function') {
+      // 老宿主没有 getQueue：明确告诉手机「读不到」，别让它一直停在「正在读取队列…」。
+      void call('remote.queue', {
+        items: [], length: 0, currentIndex: -1, queueKind: 'unavailable', version: '', at: Date.now(),
+      });
+      return;
+    }
     let page = null;
     try {
       page = playback.getQueue({ offset: 0, limit: QUEUE_LIMIT });
