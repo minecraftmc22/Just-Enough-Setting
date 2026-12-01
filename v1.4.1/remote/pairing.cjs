@@ -1,0 +1,152 @@
+/*
+ * 手机遥控：配对码、token 与设备表。
+ *
+ * 全部在 main 侧管理——配对码 6 位数字、90 秒有效、用后即焚；token 是 32 字节随机 hex，
+ * 只把 sha256(token) 存进 api.storage（明文 token 只发给手机一次，落盘的是哈希）。
+ * 撤销设备 = 删掉那个哈希，该 token 立刻失效并被踢下线。
+ *
+ * api.storage 是异步的 get/set/has/delete/keys（需 filesystem.data 权限）；
+ * 权限没给时退回这次会话内有效，功能照常。
+ */
+
+'use strict';
+
+const crypto = require('node:crypto');
+
+const CODE_TTL_MS = 90 * 1000;
+const TOKEN_BYTES = 32;
+const STORAGE_KEY = 'remote.devices.v1';
+const PORT_KEY = 'remote.port.v1';
+const ENABLED_KEY = 'remote.enabled.v1';
+
+const sha256 = (text) => crypto.createHash('sha256').update(String(text)).digest('hex');
+
+/** 生成 6 位配对码（不足补零）。 */
+const newCode = () => String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+
+/**
+ * @param {object} options
+ * @param {object} [options.storage] `api.storage`：异步 get/set
+ * @param {object} [options.log] `api.log`
+ */
+function createPairing({ storage = null, log = null } = {}) {
+  /** @type {Array<{tokenHash:string, deviceName:string, pairedAt:number, lastSeen:number}>} */
+  let devices = [];
+  let code = newCode();
+  let codeExpiresAt = Date.now() + CODE_TTL_MS;
+  let enabled = false;
+  let port = 0; // 0 = 系统分配
+
+  const persist = () => {
+    if (!storage?.set) return;
+    Promise.resolve(storage.set(STORAGE_KEY, devices)).catch((error) => {
+      log?.warn?.('remote: could not persist device list', error);
+    });
+  };
+  const persistPort = () => {
+    if (!storage?.set) return;
+    Promise.resolve(storage.set(PORT_KEY, port)).catch(() => {});
+  };
+  const persistEnabled = () => {
+    if (!storage?.set) return;
+    Promise.resolve(storage.set(ENABLED_KEY, enabled)).catch(() => {});
+  };
+
+  // 启动异步恢复（不阻塞调用方）；恢复期间内存里先放空设备表。
+  if (storage?.get) {
+    Promise.all([
+      Promise.resolve(storage.get(STORAGE_KEY)).catch(() => null),
+      Promise.resolve(storage.get(PORT_KEY)).catch(() => null),
+      Promise.resolve(storage.get(ENABLED_KEY)).catch(() => null),
+    ]).then(([storedDevices, storedPort, storedEnabled]) => {
+      if (Array.isArray(storedDevices)) {
+        devices = storedDevices.filter((item) => item && typeof item.tokenHash === 'string');
+      }
+      if (Number.isInteger(storedPort) && storedPort >= 0 && storedPort <= 65535) port = storedPort;
+      // 总开关刻意不持久化：每次启动默认关，用户要显式打开（安全）。
+      void storedEnabled;
+    }).catch((error) => {
+      log?.warn?.('remote: could not restore settings', error);
+    });
+  }
+
+  const regenerate = () => {
+    code = newCode();
+    codeExpiresAt = Date.now() + CODE_TTL_MS;
+    return info();
+  };
+
+  const info = () => ({
+    code,
+    expiresAt: codeExpiresAt,
+    ttlMs: CODE_TTL_MS,
+    enabled,
+    port,
+    devices: devices.map((device) => ({
+      tokenHash: device.tokenHash,
+      deviceName: device.deviceName,
+      pairedAt: device.pairedAt,
+      lastSeen: device.lastSeen,
+    })),
+  });
+
+  const setEnabled = (value) => {
+    enabled = Boolean(value);
+    persistEnabled();
+    return enabled;
+  };
+  const setPort = (value) => {
+    const next = Number(value);
+    port = Number.isInteger(next) && next >= 0 && next <= 65535 ? next : 0;
+    persistPort();
+    return port;
+  };
+
+  /** 校验配对码 + 签发 token。配对码用后即焚。 */
+  const pair = (candidate, deviceName) => {
+    const now = Date.now();
+    if (!code || now > codeExpiresAt || String(candidate ?? '') !== code) {
+      return { ok: false, error: 'invalid-or-expired-code' };
+    }
+    const token = crypto.randomBytes(TOKEN_BYTES).toString('hex');
+    const tokenHash = sha256(token);
+    devices.push({
+      tokenHash,
+      deviceName: String(deviceName || '未命名设备').slice(0, 80),
+      pairedAt: now,
+      lastSeen: now,
+    });
+    code = ''; // 用后即焚
+    codeExpiresAt = 0;
+    persist();
+    return { ok: true, token, tokenHash };
+  };
+
+  /** 校验 token；成功时更新 lastSeen（不落盘，避免高频写）。 */
+  const verify = (token) => {
+    if (typeof token !== 'string' || token.length !== TOKEN_BYTES * 2) return null;
+    const tokenHash = sha256(token);
+    const device = devices.find((item) => item.tokenHash === tokenHash);
+    if (!device) return null;
+    device.lastSeen = Date.now();
+    return device;
+  };
+
+  /** 撤销设备：按 tokenHash 删除；返回是否删掉了东西。 */
+  const revoke = (tokenHash) => {
+    const before = devices.length;
+    devices = devices.filter((item) => item.tokenHash !== tokenHash);
+    if (devices.length !== before) persist();
+    return devices.length !== before;
+  };
+
+  const deviceCount = () => devices.length;
+
+  return {
+    info, regenerate, setEnabled, setPort, pair, verify, revoke, deviceCount,
+    get enabled() { return enabled; },
+    get port() { return port; },
+  };
+}
+
+module.exports = { createPairing };

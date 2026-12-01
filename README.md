@@ -6,7 +6,8 @@ Folia 播放器的模组（mod id `just-enough-setting`）。把系统媒体（W
 专辑栏、浏览器标签页标题，以及 Steam 好友列表里那句「正在玩」，交给同一套可拖拽的片段列表自由编排：歌曲名、
 歌手、专辑、歌词、翻译、逐词歌词、播放时长（已播放 + 进度条 + 总时长，模板可改）、自定义网站名与连接符
 （连接符可以就是一个空格）；歌词延迟可自动精确排期到行时间戳，也可手动 ±3 秒；带快速预设、JSON 导入导出与
-实时诊断面板。
+实时诊断面板。1.4.x 起另带一套局域网手机遥控：面板里打开服务并显示二维码，手机扫码配对后即可控制播放、
+看封面与滚动歌词。
 
 系统媒体三行与窗口标题是 Folia 自己的界面状态，不是它给模组的接口：模组默认一次都不碰，需要你在模组面板里
 明确同意之后才接管，随时可以撤销并还原。
@@ -25,9 +26,10 @@ Folia 播放器的模组（mod id `just-enough-setting`）。把系统媒体（W
 | [`v1.2.4/`](v1.2.4) | 1.2.4 | 2026-11-11 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` | `index.cjs` + 客户端 | 37 | 8.8 MB |
 | [`v1.3.0/`](v1.3.0) | 1.3.0 | 2026-11-12 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` | `index.cjs` + 客户端 | 38 | 9.1 MB |
 | [`v1.3.1/`](v1.3.1) | 1.3.1 | 2026-11-12 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` | `index.cjs` + 客户端 | 38 | 9.1 MB |
+| [`v1.4.1/`](v1.4.1) | 1.4.1 | 2026-12-01 | Folium 2 名字就绪（清单仍写 1） | `stageLayers` + `filesystem.data` + `playback.control` | `index.cjs` + 客户端 | 44 | 9.2 MB |
 
 「归档日期」取自本机备份目录的时间戳，不是发布日期。每个版本对应一个同名的 git 标签（`v1.1.0` … `v1.2.4`），
-标签指向「加入该版本」的那次提交（`v1.1.0` … `v1.3.1`）。
+标签指向「加入该版本」的那次提交（`v1.1.0` … `v1.4.1`）。
 
 ## 各个版本
 
@@ -104,6 +106,36 @@ Folia 自己的界面状态，不是它给模组的接口。
 （旧表是 41 行——`psl` 与 `zstddec` 的产物模块是 `.cjs`，此前被提取脚本漏掉，两行都已补上并附原文）。
 `preview.png` 换成带 1.3.1 徽标的同一张图。
 
+### v1.4.1 — 手机遥控
+
+在局域网里起一个遥控服务：电脑端的面板多出「SMTC 设置 · 手机遥控」整页，打开服务后显示二维码，手机 App
+（[`folia-remote`](https://github.com/minecraftmc22/folia-remote)）扫码配对，就能播放/暂停、切歌、拖进度条，
+并看到封面、歌曲信息与滚动歌词。
+
+- **配对不是靠局域网广播，是靠一次性配对码**：二维码里是一个 `fmp://<ip>:<port>/<6 位码>` 深链，配对码
+  5 分钟过期、用过一次就作废；手机 `POST /api/pair` 换一个 64 位十六进制的会话 token，之后 WebSocket
+  （`/ws?token=…`）与所有 HTTP 接口都认这个 token。没配对的设备拿不到任何播放信息。
+- **服务只监听、不外连**：`remote/server.cjs` 起的是本机 HTTP + WebSocket，用 `os.networkInterfaces()`
+  挑局域网地址（`192.168/10./172.16-31` 加分，`169.254` 与 Hyper-V / VMware / WSL / Docker / Tailscale
+  等虚拟网卡减分），面板上会把其余候选地址也列出来，主地址连不上时可以手输。
+- **新权限 `playback.control`**：遥控要真的控制播放，`lib/remote-bridge.mjs` 就是把这些命令转成
+  `folium.playback.toggle / play / pause / next / previous / seek / setVolume`。没有这个权限时遥控服务
+  照常起来，但控制按钮发下去不会有效果。
+- **协议分两类消息**：`kind: "state"` 是全量快照（歌曲 / 播放状态 / 进度 / 时长 / 封面 / 歌词），
+  `kind: "position"` 是每秒一次的轻量进度包，只带 `position` 与 `state`。分开是因为手机上不能拿进度包当
+  全量状态解析——那会把歌曲与歌词一起清空。
+- **歌词推动时机**：换歌时先只推 `state`（不带旧歌词），等 `lyrics.loaded` 再推词；每行除了 `words` 还带
+  `fullText`，`words` 里补回了词间空格（`alignWordsToLine`），所以西文歌词不会粘成一个词。
+
+相对 1.3.1 改动的文件：`mod.json`、`client.mjs`、`index.cjs`、`lib/config.mjs`、`lib/i18n.mjs`、
+`ui/panel.mjs`；新增 `lib/remote-bridge.mjs`、`remote/pairing.cjs`、`remote/server.cjs`、`remote/ws.cjs`、
+`ui/qr.mjs`、`ui/remote-section.mjs`。`preview.png` 与 `steam/` 未变。
+
+配对二维码是模组自己画的（`ui/qr.mjs`，不引第三方库，因为模组目录要能通过内容摘要校验）。1.4.0 内部版本里
+这份生成器把格式信息的位序写反、第二份副本又写成了转置，码字本身与参考实现一致但格式信息非法，所有解码器
+都会拒识——现象就是手机怎么扫都配不上。1.4.1 修正了位序与两处摆放位置，并在开发仓库的冒烟测试里加了
+v2 码的 sha256 黄金样本，防止再退回去。
+
 ## 许可证
 
 本仓库与全部版本目录均为 **AGPL-3.0**（[`LICENSE`](LICENSE) 是 FSF 的原文，未作改动）。
@@ -122,12 +154,14 @@ Steam 连接器里捆了第三方代码，各自的许可证**没有**被 AGPL �
 ## 图标与市场介绍图
 
 - `assets/icon.png`（1024×1024，圆角透明）与 `assets/icon.svg`（矢量原件，任意尺寸重出都清晰）。
-- `v1.3.1/preview.png`：模组市场卡片顶部的 16:9 介绍图，1280×720，543 KB。`mod.json` 里的
-  `preview` 指向它；宿主只校验路径与扩展名，推荐尺寸与 1 MB 上限来自 folium-compound 的提交要求。
-- `v1.2.4/preview.png`：上一代（175 KB），用面板 DOM 拼的，界面对不上真机，已被替换。
+- `v1.4.1/preview.png`：当前这版市场卡片图，1280×720，548 KB。`mod.json` 里的 `preview` 指向它；宿主只校验
+  路径与扩展名，推荐尺寸与 1 MB 上限来自 folium-compound 的提交要求。
+- `v1.3.1/preview.png`：上一版（543 KB），同一套版式，徽标与说明文字还是 1.3.1 的。
+- `v1.2.4/preview.png`：更早一代（175 KB），用面板 DOM 拼的，界面对不上真机，已被替换。
 
-1.3.x 这张图里的界面像素**全部取自真机截图**：右侧是设置面板「系统媒体（SMTC）」那一节的真实渲染，
+1.3.x 起这张图里的界面像素**全部取自真机截图**：右侧是设置面板「系统媒体（SMTC）」那一节的真实渲染，
 左下是系统媒体卡片与 Steam 好友行，脚本只做裁切、放大与排版（`dev/folium/preview/preview-card.py`）。
+1.4.1 只换了徽标与那段说明文字（加了手机遥控一句），版式与截图未动——遥控页的真机截图还没拍。
 1.2.4 那张是把面板 DOM 塞进假窗口拼的，所以看起来像界面但控件状态与真机不符。
 
 ## 从 Folium 1 到 Folium 2 的改名对照
@@ -152,10 +186,11 @@ Steam 连接器里捆了第三方代码，各自的许可证**没有**被 AGPL �
 1. 选一个版本目录，把**目录里的内容**（`mod.json` 及其同级文件与子目录）整个复制到
    `%APPDATA%\Folia\mods\Just-Enough-Setting\`。目录名可以随意，宿主按 `mod.json` 的 `id` 识别模组。
 2. 重启 Folia。首次启用会显示内容摘要并要求你确认信任这个模组。
-3. 在模组面板里打开「SMTC 设置」分区调片段编排。
+3. 在模组面板里打开「SMTC 设置」分区调片段编排；1.4.x 的手机遥控在「SMTC 设置 · 手机遥控」整页里开。
 
 同一个 `id` 只能装一份，装新版本前先把旧目录移走或改名。Steam 相关设置需要 `filesystem.data` 权限，若清单
-里声明了但宿主没给，模组会退回「这次会话内有效」的凭据。
+里声明了但宿主没给，模组会退回「这次会话内有效」的凭据。手机遥控的控制按钮需要 `playback.control` 权限：
+没有它时服务照常起来、状态照常推送，但发下去的播放/切歌/拖动会被宿主忽略。
 
 ## 关于 steam/vendor.cjs
 
@@ -188,8 +223,8 @@ cd .. && node .steam-bundle/build.mjs      # 缺省指向 v1.3.1/
 
 ## 说明
 
-- `v1.2.4/` 里没有 `README.md`：开发仓库的模组目录里那份 169 KB 的 README 是 Folia 自己的《模组包规范》，
-  不属于本模组，归档时略去。
+- `v1.4.1/` 同样没有 `README.md`，理由同上：模组目录里那份是 Folia 自己的《模组包规范》，不属于本模组。
+
 - `v1.2.3/` 里的 `steam/node_modules/lzma` 是运行时依赖，不是误提交的依赖树。`v1.2.4/` 起改放
   `steam/deps/lzma`：folium-compound 的导入脚本会跳过任何一层叫 `node_modules` 的目录
   （`tools/ci/lib/source.mjs` 的 `isExcludedFromImport`），照原样提交的话签名包里会缺这个包，
