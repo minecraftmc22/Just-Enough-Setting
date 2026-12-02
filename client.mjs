@@ -55,6 +55,13 @@ export default function activate(folium) {
   let controller = null;
   let panelMount = null;
   let remoteBridge = null;
+  // 手机端「主题跟随」要读宿主的主题变量（--folium-accent 等，Folium 契约挂在模组挂载容器上）。
+  // 挂载发生在 activate 返回之后，这里记下最近一次的容器给 remoteBridge 读。
+  let themeContainer = null;
+  const withThemeProbe = (inner) => (container, ctx) => {
+    themeContainer = container;
+    return inner?.(container, ctx);
+  };
 
   // 面板挂载点在注册之后才建得出来（要先拿到 settingsSections 的设置句柄），
   // 所以这里先给一层惰性转发：宿主挂载发生在 activate 返回之后，一定拿得到真身。
@@ -66,7 +73,7 @@ export default function activate(folium) {
       en: 'Fragment layout for the three system media rows and the tab title, lyric delay, presets, import/export. Taking over Folia’s own interface state needs your explicit consent here.',
     },
     settings: SETTINGS_SCHEMA,
-    settingsPanel: (container, ctx) => panelMount?.(container, ctx),
+    settingsPanel: (container, ctx) => withThemeProbe(panelMount)(container, ctx),
   });
 
   // `section.settings` 是宿主给的设置读写面（get / set / onChange）；Folium 1.5 把它叫 `params`。
@@ -79,7 +86,7 @@ export default function activate(folium) {
     id: HOME_TAB_ID,
     label: { 'zh-CN': 'JES', en: 'JES' },
     order: 520,
-    mount: createPanelMount({ folium, controller, variant: 'page' }),
+    mount: withThemeProbe(createPanelMount({ folium, controller, variant: 'page' })),
   });
 
   // 播放页上的诊断层。这个层始终注册，因为它是宿主歌词时钟的探针——
@@ -232,6 +239,25 @@ export default function activate(folium) {
     folium,
     settings: section.settings,
     getContext: () => controller.getContext(),
+    // 手机端主题跟随：读宿主契约里的 --folium-* 主题变量（整页或面板任一挂上即可）。
+    getTheme: () => {
+      const probe = themeContainer?.isConnected
+        ? themeContainer
+        : document.querySelector('[data-folium-owner="just-enough-setting"]');
+      if (!probe) return null;
+      try {
+        const style = getComputedStyle(probe);
+        const read = (name) => style.getPropertyValue(name).trim();
+        const theme = {
+          accent: read('--folium-accent'),
+          primary: read('--folium-primary'),
+          bg: read('--folium-bg'),
+        };
+        return theme.accent ? theme : null;
+      } catch {
+        return null;
+      }
+    },
     log: folium.log,
   });
   let activeOff = null;

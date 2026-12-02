@@ -122,6 +122,8 @@ function createRemoteServer({
   let queueSnapshot = null;
   /** 电脑端主窗口的「穿透 / 置顶」开关。单独存，新连接进来先补一份。 */
   let windowSnapshot = null;
+  /** 宿主主题（--folium-accent 等手机端「主题跟随」用）。单独存，新连接进来先补一份。 */
+  let themeSnapshot = null;
   /** 歌词分片累积：songId -> Map<chunkIndex, lines[]>。收齐后合成一条 state 广播。 */
   const lyricChunks = new Map();
 
@@ -220,6 +222,19 @@ function createRemoteServer({
         at: Date.now(),
       };
       if (wsServer) wsServer.broadcast(JSON.stringify(windowSnapshot));
+      return;
+    } else if (kind === 'theme') {
+      // 手机端的「主题跟随」。值只在换歌 / 切明暗时变（渲染侧已去重），照旧缓存并广播，
+      // 新连接进来先补一份，进界面就是电脑端当前的配色。
+      const data = payload && typeof payload === 'object' ? payload : {};
+      themeSnapshot = {
+        kind: 'theme',
+        accent: String(data.accent || ''),
+        primary: String(data.primary || ''),
+        bg: String(data.bg || ''),
+        at: Date.now(),
+      };
+      if (wsServer) wsServer.broadcast(JSON.stringify(themeSnapshot));
       return;
     } else if (kind === 'lyricChunk') {
       // 分片累积：按 songId 归并，收齐 chunkCount 片后合成完整歌词。
@@ -409,6 +424,7 @@ function createRemoteServer({
         client.send(JSON.stringify(configPayload()));
         if (queueSnapshot) client.send(JSON.stringify(queueSnapshot));
         if (windowSnapshot) client.send(JSON.stringify(windowSnapshot));
+        if (themeSnapshot) client.send(JSON.stringify(themeSnapshot));
         client.onMessage((text) => {
           let command;
           try { command = JSON.parse(text); } catch { return; }
