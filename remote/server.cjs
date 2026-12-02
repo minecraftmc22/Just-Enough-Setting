@@ -209,8 +209,8 @@ function createRemoteServer({
       if (wsServer) wsServer.broadcast(JSON.stringify(queueSnapshot));
       return;
     } else if (kind === 'window') {
-      // 电脑端主窗口的两个开关。只有两个布尔值，但也不并进 state：
-      // state 只在换歌/换状态时推，用户点托盘改穿透时手机要立刻知道。
+      // 主窗口的穿透 / 置顶。宿主没有公开接口后渲染侧只会推 available:false，
+      // 这里照旧缓存并广播：协议保留，手机端据此隐藏那两个按钮。
       const data = payload && typeof payload === 'object' ? payload : {};
       windowSnapshot = {
         kind: 'window',
