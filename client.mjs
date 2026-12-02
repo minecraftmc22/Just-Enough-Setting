@@ -55,13 +55,34 @@ export default function activate(folium) {
   let controller = null;
   let panelMount = null;
   let remoteBridge = null;
-  // 手机端「主题跟随」要读宿主的主题变量（--folium-accent 等，Folium 契约挂在模组挂载容器上）。
-  // 挂载发生在 activate 返回之后，这里记下最近一次的容器给 remoteBridge 读。
+  // 手机端「主题跟随」：主题色的权威来源是宿主的全局 theme.changed 事件（Folium 契约），
+  // 它不依赖 JES 面板是否开着——用户配对后关掉 JES 页面，CSS 变量那套就读不到了。
+  // 事件缓存优先；没有事件（老宿主 / 还没换过主题）时回退到模组挂载容器的 --folium-* CSS 变量。
+  let cachedTheme = null;
+  // 挂载发生在 activate 返回之后，这里记下最近一次的容器给 getTheme 回退读取。
   let themeContainer = null;
   const withThemeProbe = (inner) => (container, ctx) => {
     themeContainer = container;
     return inner?.(container, ctx);
   };
+  try {
+    if (typeof folium.events?.on === 'function') {
+      folium.events.on('theme.changed', (event) => {
+        const theme = event?.theme;
+        // FoliumTheme 的字段名是 accentColor / primaryColor / backgroundColor，值是 hex。
+        if (!theme?.accentColor) return;
+        cachedTheme = {
+          accent: String(theme.accentColor),
+          primary: String(theme.primaryColor || ''),
+          bg: String(theme.backgroundColor || ''),
+        };
+        // 遥控服务开着就立即推一帧，不用等 1Hz ticker 的下一拍。
+        if (remoteBridge?.running) remoteBridge.pushTheme();
+      });
+    }
+  } catch {
+    // 老宿主没有 theme.changed：保留 CSS 变量回退，主题跟随降级但不崩。
+  }
 
   // 面板挂载点在注册之后才建得出来（要先拿到 settingsSections 的设置句柄），
   // 所以这里先给一层惰性转发：宿主挂载发生在 activate 返回之后，一定拿得到真身。
@@ -239,8 +260,10 @@ export default function activate(folium) {
     folium,
     settings: section.settings,
     getContext: () => controller.getContext(),
-    // 手机端主题跟随：读宿主契约里的 --folium-* 主题变量（整页或面板任一挂上即可）。
+    // 手机端主题跟随：优先用 theme.changed 事件的缓存（不依赖 JES 面板开着），
+    // 没有事件时再回退到模组挂载容器的 --folium-* CSS 变量。
     getTheme: () => {
+      if (cachedTheme) return cachedTheme;
       const probe = themeContainer?.isConnected
         ? themeContainer
         : document.querySelector('[data-folium-owner="just-enough-setting"]');
