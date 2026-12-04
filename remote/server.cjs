@@ -301,7 +301,13 @@ function createRemoteServer({
         const body = await readJson(req);
         const result = pairing.pair(body.code, body.deviceName, req.socket?.remoteAddress || '');
         if (!result.ok) {
-          sendJson(res, 401, { ok: false, error: result.error });
+          // 退避中的来源回 429 并带上冷却时长，其他失败照旧 401——
+          // 手机端只看 ok/error，多出的字段不影响任何现有客户端。
+          sendJson(res, result.error === 'too-many-attempts' ? 429 : 401, {
+            ok: false,
+            error: result.error,
+            ...(result.retryAfterMs ? { retryAfterMs: result.retryAfterMs } : {}),
+          });
           return;
         }
         // 把 tokenHash 附在响应里，方便手机端展示/核对；撤销用的就是它。
@@ -327,6 +333,13 @@ function createRemoteServer({
       const target = url.searchParams.get('url');
       if (!target || !/^https?:\/\//i.test(target)) {
         sendJson(res, 400, { ok: false, error: 'bad-url' });
+        return;
+      }
+      // 只代理当前这首歌的封面：宽开的话这里就是「替已配对设备抓任意 http(s) 地址」的开放代理
+      // （SSRF——内网地址、云元数据都能探）。手机端本来就只拿 state 帧里 song.coverUrl 来请求，
+      // 收敛到等值比对不损失任何功能。
+      if (target !== snapshot?.song?.coverUrl) {
+        sendJson(res, 403, { ok: false, error: 'cover-not-current' });
         return;
       }
       try {

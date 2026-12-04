@@ -19,6 +19,18 @@ const STORAGE_KEY = 'remote.devices.v1';
 const PORT_KEY = 'remote.port.v1';
 const ENABLED_KEY = 'remote.enabled.v1';
 
+// 防穷举：配对码只有 6 位数字（100 万种组合），服务又监听在 0.0.0.0，
+// 不设限的话同网段任何设备都能在码的有效期内高速 POST /api/pair 硬试。
+// 两层限制：
+//   1. 同一张码累计错 CODE_MAX_FAILURES 次 → 立即作废换新（正常用户无感，面板本来就自动补码）；
+//   2. 同一 IP 连续错 IP_MAX_FAILURES 次 → 指数退避冷却（30s 起、翻倍、封顶 15 分钟）。
+const CODE_MAX_FAILURES = 5;
+const IP_MAX_FAILURES = 5;
+const IP_BASE_BACKOFF_MS = 30 * 1000;
+const IP_MAX_BACKOFF_MS = 15 * 60 * 1000;
+// 失败 IP 表的上限：纯防内存被撑爆（攻击者伪造大量源 IP 的场景有限，够用了）。
+const IP_TABLE_LIMIT = 64;
+
 const sha256 = (text) => crypto.createHash('sha256').update(String(text)).digest('hex');
 
 /** 生成 6 位配对码（不足补零）。 */
@@ -34,6 +46,10 @@ function createPairing({ storage = null, log = null } = {}) {
   let devices = [];
   let code = newCode();
   let codeExpiresAt = Date.now() + CODE_TTL_MS;
+  /** 当前这张码已经吃了几次错误尝试（换码即清零）。 */
+  let codeFailures = 0;
+  /** ip -> { fails, backoffMs, blockedUntil }：同一来源的连续失败与退避冷却。 */
+  const ipFailures = new Map();
   let enabled = false;
   let port = 0; // 0 = 系统分配
 
@@ -79,7 +95,52 @@ function createPairing({ storage = null, log = null } = {}) {
   const regenerate = () => {
     code = newCode();
     codeExpiresAt = Date.now() + CODE_TTL_MS;
+    codeFailures = 0;
     return info();
+  };
+
+  /** 来源 IP 归一化（去 IPv6 映射前缀）；空串表示拿不到来源（单测 / 本机回环），不做 IP 记账。 */
+  const peerOf = (ip) => String(ip || '').replace(/^::ffff:/, '').trim();
+
+  /**
+   * 记一次失败尝试。
+   * 返回该来源新进入的冷却截止时间（没触发退避则回 null），给日志和响应用。
+   */
+  const noteFailure = (peer) => {
+    codeFailures += 1;
+    if (codeFailures >= CODE_MAX_FAILURES) {
+      // 这张码已经被盯上了：立即作废换新，让已累积的尝试全部归零。
+      // 换出来的新码攻击者拿不到，穷举要在剩余 TTL 内从零开始，5 次就断一次，数学上不再成立。
+      code = newCode();
+      codeExpiresAt = Date.now() + CODE_TTL_MS;
+      codeFailures = 0;
+      log?.warn?.(`remote: pairing code rotated after ${CODE_MAX_FAILURES} failed attempts`);
+    }
+    if (!peer) return null;
+    let record = ipFailures.get(peer);
+    if (!record) {
+      if (ipFailures.size >= IP_TABLE_LIMIT) {
+        // 表满了：先清掉已出冷却期的；还满就丢最先记的那条（Map 保持插入序）。
+        const now = Date.now();
+        for (const [key, item] of ipFailures) {
+          if ((item.blockedUntil || 0) <= now) ipFailures.delete(key);
+        }
+        if (ipFailures.size >= IP_TABLE_LIMIT) ipFailures.delete(ipFailures.keys().next().value);
+      }
+      record = { fails: 0, backoffMs: 0, blockedUntil: 0 };
+      ipFailures.set(peer, record);
+    }
+    record.fails += 1;
+    if (record.fails >= IP_MAX_FAILURES) {
+      record.backoffMs = record.backoffMs > 0
+        ? Math.min(record.backoffMs * 2, IP_MAX_BACKOFF_MS)
+        : IP_BASE_BACKOFF_MS;
+      record.blockedUntil = Date.now() + record.backoffMs;
+      record.fails = 0;
+      log?.warn?.(`remote: pairing attempts from ${peer} blocked for ${Math.round(record.backoffMs / 1000)}s`);
+      return record.blockedUntil;
+    }
+    return null;
   };
 
   const info = () => ({
@@ -112,7 +173,14 @@ function createPairing({ storage = null, log = null } = {}) {
   /** 校验配对码 + 签发 token。一张码只能用一次，用完立刻换新的一张给下一台设备。 */
   const pair = (candidate, deviceName, ip = '') => {
     const now = Date.now();
+    const peer = peerOf(ip);
+    // 退避中的来源直接拒绝：码对不对都不看，猜码的速度被压到退避节奏上。
+    const record = peer ? ipFailures.get(peer) : null;
+    if (record && record.blockedUntil > now) {
+      return { ok: false, error: 'too-many-attempts', retryAfterMs: record.blockedUntil - now };
+    }
     if (!code || now > codeExpiresAt || String(candidate ?? '') !== code) {
+      noteFailure(peer);
       return { ok: false, error: 'invalid-or-expired-code' };
     }
     // 设备表有上限：一台上限 8 个（手机 + 平板 + 备用机够用了），满了先踢掉最久没联系的，
@@ -129,7 +197,7 @@ function createPairing({ storage = null, log = null } = {}) {
       deviceName: name,
       pairedAt: now,
       lastSeen: now,
-      ip: String(ip || '').replace(/^::ffff:/, '').slice(0, 48),
+      ip: peer.slice(0, 48),
     });
     // 配完就换一张新码，而不是清空。
     // 清空的话面板上是一片「—— —— ——」，第二台手机再扫旧码必然失败，看起来就像
@@ -138,6 +206,9 @@ function createPairing({ storage = null, log = null } = {}) {
     // （面板本来就会在过期后自动补一张，所以这里也不会比以前更容易被蹭。）
     code = newCode();
     codeExpiresAt = Date.now() + CODE_TTL_MS;
+    codeFailures = 0;
+    // 配对成功说明不是在猜码：这个来源的失败史清零。
+    if (peer) ipFailures.delete(peer);
     persist();
     return { ok: true, token, tokenHash, deviceName: name };
   };
