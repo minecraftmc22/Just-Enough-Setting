@@ -1,0 +1,555 @@
+/*
+ * 手机遥控：局域网 HTTP + WebSocket 服务器（跑在 Electron 主进程）。
+ *
+ * 职责边界：
+ *   - 这里只负责“网络这一层”：配对、鉴权、把 client 推来的播放状态广播给手机，
+ *     把手机的控制命令通过 onCommand 回调交给上层（再经 rpc.send 到 client 执行）。
+ *   - 播放状态的采集在渲染进程（lib/remote-bridge.mjs），它经 rpc.call 把数据送进来，
+ *     由 ingest() 收下并广播。真正的 playback.* 调用只在 client 发生。
+ *
+ * 安全：
+ *   - 总开关默认关，用户在整页显式打开才 listen。
+ *   - 除 /api/pair 外的所有请求都要带 token（查询串或 Authorization）。
+ *   - 配对码 6 位、90 秒、用后即焚；token 32 字节随机。
+ *   - 不做端口映射 / UPnP，只监听本机所有网卡（手机需在同一局域网）。
+ *
+ * 生命周期：start()/stop() 成对，失败时抛错给上层降级处理，不影响 Steam/SMTC。
+ */
+
+'use strict';
+
+const http = require('node:http');
+const os = require('node:os');
+const { createPairing } = require('./pairing.cjs');
+const { createDiscovery } = require('./discovery.cjs');
+const ws = require('./ws.cjs');
+
+const JSON_TYPE = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
+
+const sendJson = (res, status, body) => {
+  const data = Buffer.from(JSON.stringify(body), 'utf8');
+  res.writeHead(status, { ...JSON_TYPE, 'Content-Length': data.length });
+  res.end(data);
+};
+
+const readJson = (req, limitBytes = 8192) => new Promise((resolve, reject) => {
+  const chunks = [];
+  let size = 0;
+  req.on('data', (chunk) => {
+    size += chunk.length;
+    if (size > limitBytes) {
+      reject(new Error('payload too large'));
+      req.destroy();
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on('end', () => {
+    try {
+      resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {});
+    } catch (error) {
+      reject(error);
+    }
+  });
+  req.on('error', reject);
+});
+
+/**
+ * 虚拟网卡的名字（Hyper-V / VMware / VirtualBox / WSL / Docker / Tailscale / 各种 VPN）。
+ * 这些地址通常只有本机可达，手机连不上，排序时压到最后。
+ */
+const VIRTUAL_IFACE = /(vEthernet|VMware|VirtualBox|vbox|Hyper-V|WSL|Docker|br-|veth|Tailscale|ZeroTier|utun|tun\d|tap\d|Loopback|Bluetooth|Npcap|Radmin|Hamachi)/i;
+
+/** 所有可给手机连的 IPv4，按「像真实局域网」排序。 */
+const lanAddresses = () => {
+  const found = [];
+  for (const [name, list] of Object.entries(os.networkInterfaces())) {
+    for (const item of list || []) {
+      if (item.family !== 'IPv4' || item.internal) continue;
+      const address = item.address;
+      let score = 0;
+      if (/^192\.168\./.test(address)) score += 40;
+      else if (/^10\./.test(address)) score += 30;
+      else if (/^172\.(1[6-9]|2\d|3[01])\./.test(address)) score += 20;
+      else if (/^169\.254\./.test(address)) score -= 50; // 链路本地，基本连不上
+      if (VIRTUAL_IFACE.test(name)) score -= 60;
+      found.push({ name, address, score });
+    }
+  }
+  found.sort((a, b) => b.score - a.score);
+  return found;
+};
+
+/** 取一个最可能给手机连的局域网 IPv4（跳过回环与虚拟网卡）。 */
+const lanAddress = () => lanAddresses()[0]?.address || '127.0.0.1';
+
+/** 前三个点分字段：判断两个地址是不是同一个 /24。 */
+const subnetOf = (address) => String(address || '').split('.').slice(0, 3).join('.');
+
+/**
+ * 给某个请求方挑一个地址。
+ *
+ * 多网卡（有线 + 无线 + 虚拟机网桥）时,回错网段手机就连不上；请求方与哪个候选地址同 /24 就用哪个。
+ */
+const addressFor = (remoteAddress) => {
+  const list = lanAddresses();
+  const same = list.find((item) => subnetOf(item.address) === subnetOf(remoteAddress));
+  return same?.address || list[0]?.address || '127.0.0.1';
+};
+
+/**
+ * @param {object} options
+ * @param {object} options.api `api`（main 入口的宿主 API）
+ * @param {object} options.log
+ * @param {(command:object)=>void} options.onCommand 收到手机控制命令时回调
+ * @param {(patch:object)=>void} options.onConfigApply 手机改了 SMTC 配置时回调（交渲染侧写设置）
+ * @param {string} [options.appName] 发现应答里显示的名字（手机上的列表就靠它区分几台电脑）
+ * @param {string} [options.appVersion] 发现应答里自报的模组版本
+ */
+function createRemoteServer({
+  api, log = null, onCommand = null, onConfigApply = null, appName = '', appVersion = '',
+}) {
+  const pairing = createPairing({ storage: api?.storage, log });
+  let server = null;
+  let wsServer = null;
+  let discovery = null;
+  /** 最近一次全量快照（歌曲/状态/时长/歌词），新连接立刻能拿到。 */
+  let snapshot = null;
+  /** 渲染侧推上来的当前 SMTC 配置（编排 + 选项），手机进设置页要立刻看到真值。 */
+  let configSnapshot = null;
+  let startError = '';
+  /** 最近一次播放队列（手机「播放列表」页）。单独存，新连接进来直接给一份。 */
+  let queueSnapshot = null;
+  /** 电脑端主窗口的「穿透 / 置顶」开关。单独存，新连接进来先补一份。 */
+  let windowSnapshot = null;
+  /** 宿主主题（--folium-accent 等手机端「主题跟随」用）。单独存，新连接进来先补一份。 */
+  let themeSnapshot = null;
+  /** 在线搜索的最近一次结果（手机「在线搜索」页）。存最近的，手机重连时不再补发。 */
+  let omniSnapshot = null;
+  /** 电脑端歌词样式列表 + 当前值（手机「歌词样式」选择）。单独存，新连接进来先补一份。 */
+  let lyricStylesSnapshot = null;
+  /** 歌词分片累积：songId -> Map<chunkIndex, lines[]>。收齐后合成一条 state 广播。 */
+  const lyricChunks = new Map();
+
+  const onlineCount = () => (wsServer ? wsServer.clients.size : 0);
+
+  /** 当前有活连接的 tokenHash：面板据此把设备标成「在线 / 离线」。 */
+  const onlineTokens = () => {
+    const set = new Set();
+    if (!wsServer) return set;
+    for (const client of wsServer.clients) {
+      const hash = client?.meta?.tokenHash;
+      if (hash) set.add(hash);
+    }
+    return set;
+  };
+
+  const status = () => {
+    const info = pairing.info();
+    const online = onlineTokens();
+    return {
+      available: !startError,
+      reason: startError,
+      // pairing.info() 里的 port 是「配置值」（0=系统分配），必须排在前面，
+      // 让下面的实际监听端口覆盖它，否则手机扫到的是 0。
+      ...info,
+      // 设备表补一项 online：面板上「这台手机现在连着没有」比「最后活跃」直观得多。
+      devices: info.devices.map((device) => ({ ...device, online: online.has(device.tokenHash) })),
+      running: Boolean(server && server.listening),
+      host: lanAddress(),
+      // 全部候选地址：手机连不上时界面可以让用户换一个手输（虚拟网卡常抢在真网卡前面）。
+      addresses: lanAddresses().map(({ name, address }) => ({ name, address })),
+      port: server && server.listening ? server.address().port : pairing.port,
+      online: onlineCount(),
+      // 局域网发现有没有真的在听：绑定失败（防火墙 / 端口被占）时面板能说清楚，
+      // 而不是让用户对着「手机搜不到」猜。
+      discovery: Boolean(discovery?.running),
+    };
+  };
+
+  /**
+   * 发现应答的内容。只在服务真的 listening 时回应：没开服务却让手机搜到一台连不上的电脑，
+   * 比搜不到更让人困惑。
+   */
+  const announceInfo = (remoteAddress) => {
+    if (!server || !server.listening) return null;
+    let devices = 0;
+    try { devices = pairing.info().devices.length; } catch { devices = 0; }
+    return {
+      name: os.hostname() || 'Folia',
+      app: appName,
+      version: appVersion,
+      host: addressFor(remoteAddress),
+      port: server.address().port,
+      devices,
+      // 发现只解决「在哪儿」，配对仍然要电脑上那张 6 位码。
+      needsCode: true,
+    };
+  };
+
+  /** client 经 rpc.call 推来的状态/进度/歌词，收下并广播。 */
+  const ingest = (kind, payload) => {
+    if (kind === 'state') {
+      const previousSongId = snapshot?.song?.id ?? null;
+      snapshot = { ...(snapshot || {}), ...(payload || {}), kind: 'state', at: Date.now() };
+      const nextSongId = snapshot.song?.id ?? null;
+      // 换歌时先清掉上一首的歌词：state 通常比新的 lyrics 先到，不清就会让手机短暂显示串台的词。
+      if (nextSongId !== previousSongId) {
+        snapshot.lyrics = [];
+        lyricChunks.clear();
+      }
+    } else if (kind === 'lyrics') {
+      snapshot = { ...(snapshot || {}), lyrics: payload?.lines ?? [], songId: payload?.songId ?? snapshot?.songId, kind: 'state', at: Date.now() };
+    } else if (kind === 'queue') {
+      // 队列单独广播，不塞进 state：几百条一首，跟着每秒的进度包走会把 WS 撑爆。
+      const data = payload && typeof payload === 'object' ? payload : {};
+      queueSnapshot = {
+        kind: 'queue',
+        items: Array.isArray(data.items) ? data.items : [],
+        length: Number(data.length) || 0,
+        currentIndex: Number.isFinite(data.currentIndex) ? data.currentIndex : -1,
+        queueKind: data.queueKind || 'queue',
+        version: data.version || '',
+        at: Date.now(),
+      };
+      if (wsServer) wsServer.broadcast(JSON.stringify(queueSnapshot));
+      return;
+    } else if (kind === 'window') {
+      // 主窗口的穿透 / 置顶。宿主没有公开接口后渲染侧只会推 available:false，
+      // 这里照旧缓存并广播：协议保留，手机端据此隐藏那两个按钮。
+      const data = payload && typeof payload === 'object' ? payload : {};
+      windowSnapshot = {
+        kind: 'window',
+        available: data.available === true,
+        clickThrough: data.clickThrough === true,
+        alwaysOnTop: data.alwaysOnTop === true,
+        at: Date.now(),
+      };
+      if (wsServer) wsServer.broadcast(JSON.stringify(windowSnapshot));
+      return;
+    } else if (kind === 'theme') {
+      // 手机端的「主题跟随」。值只在换歌 / 切明暗时变（渲染侧已去重），照旧缓存并广播，
+      // 新连接进来先补一份，进界面就是电脑端当前的配色。
+      const data = payload && typeof payload === 'object' ? payload : {};
+      themeSnapshot = {
+        kind: 'theme',
+        accent: String(data.accent || ''),
+        primary: String(data.primary || ''),
+        bg: String(data.bg || ''),
+        at: Date.now(),
+      };
+      if (wsServer) wsServer.broadcast(JSON.stringify(themeSnapshot));
+      return;
+    } else if (kind === 'omni') {
+      // 手机「在线搜索」的结果帧。这是一次搜索的应答：广播出去，但不给新连接补发
+      // （重连进来的手机重新搜一次才有意义，补发旧结果反而误导）。
+      const data = payload && typeof payload === 'object' ? payload : {};
+      omniSnapshot = {
+        kind: 'omni',
+        searchId: String(data.searchId || ''),
+        query: String(data.query || ''),
+        providers: Array.isArray(data.providers) ? data.providers : [],
+        results: Array.isArray(data.results) ? data.results : [],
+        hasMore: data.hasMore === true,
+        error: String(data.error || ''),
+        at: Date.now(),
+      };
+      if (wsServer) wsServer.broadcast(JSON.stringify(omniSnapshot));
+      return;
+    } else if (kind === 'lyricStyles') {
+      // 电脑端歌词样式（宿主可视化模式列表 + 当前值）。新连接进来先补一份。
+      const data = payload && typeof payload === 'object' ? payload : {};
+      lyricStylesSnapshot = {
+        kind: 'lyricStyles',
+        available: data.available === true,
+        current: String(data.current || ''),
+        styles: Array.isArray(data.styles) ? data.styles : [],
+        at: Date.now(),
+      };
+      if (wsServer) wsServer.broadcast(JSON.stringify(lyricStylesSnapshot));
+      return;
+    } else if (kind === 'lyricChunk') {
+      // 分片累积：按 songId 归并，收齐 chunkCount 片后合成完整歌词。
+      const { songId, chunkIndex, chunkCount, lines } = payload || {};
+      if (!songId || !Number.isInteger(chunkIndex) || !Number.isInteger(chunkCount) || chunkCount < 1) return;
+      let parts = lyricChunks.get(songId);
+      if (!parts || parts.count !== chunkCount) {
+        parts = { count: chunkCount, pieces: new Map() };
+        lyricChunks.set(songId, parts);
+      }
+      parts.pieces.set(chunkIndex, Array.isArray(lines) ? lines : []);
+      if (parts.pieces.size < chunkCount) return; // 没收齐
+      const merged = [];
+      for (let i = 0; i < chunkCount; i += 1) {
+        const piece = parts.pieces.get(i);
+        if (Array.isArray(piece)) merged.push(...piece);
+      }
+      lyricChunks.delete(songId);
+      snapshot = { ...(snapshot || {}), lyrics: merged, songId, kind: 'state', at: Date.now() };
+    } else {
+      // position 等高频小包：不改写快照主体，直接广播轻量消息。
+      if (wsServer) wsServer.broadcast(JSON.stringify({ kind, ...(payload || {}) }));
+      return;
+    }
+    if (wsServer) wsServer.broadcast(JSON.stringify(snapshot));
+  };
+
+  /** 渲染侧推上来的配置：存一份给新连接，同时广播给已连的手机。 */
+  const setConfig = (payload) => {
+    if (!payload || typeof payload !== 'object') return { ok: false, error: 'bad-config' };
+    configSnapshot = {
+      layout: payload.layout && typeof payload.layout === 'object' ? payload.layout : {},
+      options: payload.options && typeof payload.options === 'object' ? payload.options : {},
+    };
+    if (wsServer) {
+      wsServer.broadcast(JSON.stringify({ kind: 'config', ...configSnapshot }));
+    }
+    return { ok: true };
+  };
+
+  const configPayload = () => ({
+    kind: 'config',
+    layout: configSnapshot?.layout ?? {},
+    options: configSnapshot?.options ?? {},
+  });
+
+  const tokenFrom = (req, url) => (
+    url.searchParams.get('token') || String(req.headers.authorization || '').replace(/^Bearer\s+/i, '') || ''
+  );
+
+  const handleRequest = async (req, res) => {
+    const url = new URL(req.url || '/', 'http://localhost');
+    const pathname = url.pathname;
+
+    // 健康检查不需要鉴权，方便手机/脚本确认服务在线。
+    if (pathname === '/api/health' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, service: 'folia-remote', online: onlineCount() });
+      return;
+    }
+
+    // 配对：唯一不需要 token 的写接口。
+    if (pathname === '/api/pair' && req.method === 'POST') {
+      try {
+        const body = await readJson(req);
+        const result = pairing.pair(body.code, body.deviceName, req.socket?.remoteAddress || '');
+        if (!result.ok) {
+          // 退避中的来源回 429 并带上冷却时长，其他失败照旧 401——
+          // 手机端只看 ok/error，多出的字段不影响任何现有客户端。
+          sendJson(res, result.error === 'too-many-attempts' ? 429 : 401, {
+            ok: false,
+            error: result.error,
+            ...(result.retryAfterMs ? { retryAfterMs: result.retryAfterMs } : {}),
+          });
+          return;
+        }
+        // 把 tokenHash 附在响应里，方便手机端展示/核对；撤销用的就是它。
+        sendJson(res, 200, { ok: true, token: result.token, tokenHash: result.tokenHash });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: error?.message || 'bad-request' });
+      }
+      return;
+    }
+
+    const device = pairing.verify(tokenFrom(req, url), req.socket?.remoteAddress || '');
+    if (!device) {
+      sendJson(res, 401, { ok: false, error: 'unauthorized' });
+      return;
+    }
+
+    if (pathname === '/api/snapshot' && req.method === 'GET') {
+      sendJson(res, 200, snapshot || { kind: 'state', song: null, state: 'stopped', position: 0, duration: 0, lyrics: [] });
+      return;
+    }
+
+    if (pathname === '/api/cover' && req.method === 'GET') {
+      const target = url.searchParams.get('url');
+      if (!target || !/^https?:\/\//i.test(target)) {
+        sendJson(res, 400, { ok: false, error: 'bad-url' });
+        return;
+      }
+      // 只代理当前这首歌的封面：宽开的话这里就是「替已配对设备抓任意 http(s) 地址」的开放代理
+      // （SSRF——内网地址、云元数据都能探）。手机端本来就只拿 state 帧里 song.coverUrl 来请求，
+      // 收敛到等值比对不损失任何功能。
+      if (target !== snapshot?.song?.coverUrl) {
+        sendJson(res, 403, { ok: false, error: 'cover-not-current' });
+        return;
+      }
+      try {
+        const upstream = await fetch(target, { signal: AbortSignal.timeout(8000) });
+        if (!upstream.ok) throw new Error(`upstream ${upstream.status}`);
+        const type = upstream.headers.get('content-type') || 'image/jpeg';
+        if (!/^image\//i.test(type)) throw new Error('not an image');
+        const buf = Buffer.from(await upstream.arrayBuffer());
+        if (buf.length > 8 * 1024 * 1024) throw new Error('image too large');
+        res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=3600', 'Content-Length': buf.length });
+        res.end(buf);
+      } catch (error) {
+        log?.warn?.('remote cover proxy failed', error);
+        sendJson(res, 502, { ok: false, error: 'cover-unavailable' });
+      }
+      return;
+    }
+
+    // 手机上的「SMTC 设置」页：先读当前配置，再提交改动。
+    // 提交只往渲染侧递补丁，写设置与校验都在那边做（宿主负责夹区间、过滤未知片段），
+    // 写完配置会经 remote.config 回到这里，再广播给所有手机——手机看到的永远是电脑端的真值。
+    if (pathname === '/api/settings' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, ...configPayload() });
+      return;
+    }
+
+    if (pathname === '/api/settings' && req.method === 'POST') {
+      try {
+        const body = await readJson(req, 32768);
+        const patch = {};
+        if (body && typeof body === 'object') {
+          if (body.layout && typeof body.layout === 'object') patch.layout = body.layout;
+          if (body.options && typeof body.options === 'object') patch.options = body.options;
+        }
+        if (!Object.keys(patch).length) {
+          sendJson(res, 400, { ok: false, error: 'empty-patch' });
+          return;
+        }
+        onConfigApply?.(patch);
+        sendJson(res, 200, { ok: true });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: error?.message || 'bad-request' });
+      }
+      return;
+    }
+
+    // 手机主动取消配对：把自己从设备表里删掉，之后这个 token 立刻失效。
+    // 电脑端的面板也会同步少一行（靠 remote.status 的轮询）。
+    if (pathname === '/api/unpair' && req.method === 'POST') {
+      const removed = pairing.revoke(device.tokenHash);
+      sendJson(res, 200, { ok: true, removed });
+      return;
+    }
+
+    // 手机也可以用 HTTP 发命令（WS 不可用时的退路）。
+    if (pathname === '/api/command' && req.method === 'POST') {
+      try {
+        const body = await readJson(req);
+        onCommand?.(body);
+        sendJson(res, 200, { ok: true });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: error?.message || 'bad-request' });
+      }
+      return;
+    }
+
+    sendJson(res, 404, { ok: false, error: 'not-found' });
+  };
+
+  const start = () => {
+    if (server && server.listening) return status();
+    startError = '';
+    server = http.createServer((req, res) => {
+      handleRequest(req, res).catch((error) => {
+        log?.warn?.('remote request handler threw', error);
+        if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'internal' });
+      });
+    });
+    wsServer = ws.attach(server, {
+      log,
+      onConnection: (client, req) => {
+        const url = new URL(req.url || '/', 'http://localhost');
+        const device = pairing.verify(url.searchParams.get('token') || '', req.socket?.remoteAddress || '');
+        if (!device) {
+          // 带上 reason：手机端据此判断「被电脑端撤销了」，直接清掉本地配对回配对页，
+          // 而不是无限重连一个永远 401 的服务。
+          client.send(JSON.stringify({ kind: 'revoked', reason: 'unauthorized' }));
+          client.close();
+          return;
+        }
+        client.meta.deviceName = device.deviceName;
+        client.meta.tokenHash = device.tokenHash;
+        // 新连接先发一份全量快照 + 当前配置，随后靠广播。
+        client.send(JSON.stringify(snapshot || { kind: 'state', song: null, state: 'stopped', position: 0, duration: 0, lyrics: [] }));
+        client.send(JSON.stringify(configPayload()));
+        if (queueSnapshot) client.send(JSON.stringify(queueSnapshot));
+        if (windowSnapshot) client.send(JSON.stringify(windowSnapshot));
+        if (themeSnapshot) client.send(JSON.stringify(themeSnapshot));
+        if (lyricStylesSnapshot) client.send(JSON.stringify(lyricStylesSnapshot));
+        client.onMessage((text) => {
+          let command;
+          try { command = JSON.parse(text); } catch { return; }
+          if (command && typeof command === 'object') onCommand?.(command);
+        });
+      },
+    });
+    wsServer.startHeartbeat(10000);
+
+    return new Promise((resolve, reject) => {
+      const onError = (error) => {
+        startError = error?.message || String(error);
+        try { server?.close(); } catch { /* noop */ }
+        server = null;
+        wsServer = null;
+        reject(error);
+      };
+      server.once('error', onError);
+      server.listen(pairing.port, '0.0.0.0', () => {
+        server.removeListener('error', onError);
+        server.on('error', (error) => {
+          startError = error?.message || String(error);
+          log?.warn?.('remote server error', error);
+        });
+        // HTTP 先起来，发现随后：发现是可选增强，绑定失败（端口被占、沙箱限制）只记日志，
+        // 手机照样能手输地址配对。
+        try {
+          discovery = createDiscovery({ log, getInfo: announceInfo });
+          discovery.start();
+        } catch (error) {
+          log?.warn?.('remote discovery could not start', error);
+          discovery = null;
+        }
+        resolve(status());
+      });
+    });
+  };
+
+  const stop = () => {
+    if (discovery) {
+      discovery.stop();
+      discovery = null;
+    }
+    if (wsServer) {
+      wsServer.stopHeartbeat();
+      wsServer.closeAll();
+      wsServer = null;
+    }
+    if (server) {
+      const old = server;
+      server = null;
+      old.close();
+    }
+  };
+
+  return {
+    ingest, status, start, stop, setConfig,
+    /** 配置恢复完成的信号：主进程要按恢复后的 enabled 决定是否 listen。 */
+    ready: pairing.ready,
+    // 换码后回一份完整状态：只回 pairing.info() 的话，面板会拿着「没有 online 字段」的设备表
+    // 重画一遍，刚连上的那台会闪一下「离线」。
+    regenerate: () => { pairing.regenerate(); return status(); },
+    setEnabled: (value) => pairing.setEnabled(value),
+    setPort: (value) => pairing.setPort(value),
+    revoke: (tokenHash) => {
+      const removed = pairing.revoke(tokenHash);
+      if (removed && wsServer) {
+        // 踢掉对应用户的在线连接，并明确告诉它「是被撤销了」——手机据此清本地配对。
+        for (const client of [...wsServer.clients]) {
+          if (client.meta.tokenHash === tokenHash) {
+            client.send(JSON.stringify({ kind: 'revoked', reason: 'revoked-by-host' }));
+            client.close();
+          }
+        }
+      }
+      return removed;
+    },
+    get enabled() { return pairing.enabled; },
+  };
+}
+
+module.exports = { createRemoteServer };
