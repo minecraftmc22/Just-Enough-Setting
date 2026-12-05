@@ -124,6 +124,10 @@ function createRemoteServer({
   let windowSnapshot = null;
   /** 宿主主题（--folium-accent 等手机端「主题跟随」用）。单独存，新连接进来先补一份。 */
   let themeSnapshot = null;
+  /** 在线搜索的最近一次结果（手机「在线搜索」页）。存最近的，手机重连时不再补发。 */
+  let omniSnapshot = null;
+  /** 电脑端歌词样式列表 + 当前值（手机「歌词样式」选择）。单独存，新连接进来先补一份。 */
+  let lyricStylesSnapshot = null;
   /** 歌词分片累积：songId -> Map<chunkIndex, lines[]>。收齐后合成一条 state 广播。 */
   const lyricChunks = new Map();
 
@@ -235,6 +239,34 @@ function createRemoteServer({
         at: Date.now(),
       };
       if (wsServer) wsServer.broadcast(JSON.stringify(themeSnapshot));
+      return;
+    } else if (kind === 'omni') {
+      // 手机「在线搜索」的结果帧。这是一次搜索的应答：广播出去，但不给新连接补发
+      // （重连进来的手机重新搜一次才有意义，补发旧结果反而误导）。
+      const data = payload && typeof payload === 'object' ? payload : {};
+      omniSnapshot = {
+        kind: 'omni',
+        searchId: String(data.searchId || ''),
+        query: String(data.query || ''),
+        providers: Array.isArray(data.providers) ? data.providers : [],
+        results: Array.isArray(data.results) ? data.results : [],
+        hasMore: data.hasMore === true,
+        error: String(data.error || ''),
+        at: Date.now(),
+      };
+      if (wsServer) wsServer.broadcast(JSON.stringify(omniSnapshot));
+      return;
+    } else if (kind === 'lyricStyles') {
+      // 电脑端歌词样式（宿主可视化模式列表 + 当前值）。新连接进来先补一份。
+      const data = payload && typeof payload === 'object' ? payload : {};
+      lyricStylesSnapshot = {
+        kind: 'lyricStyles',
+        available: data.available === true,
+        current: String(data.current || ''),
+        styles: Array.isArray(data.styles) ? data.styles : [],
+        at: Date.now(),
+      };
+      if (wsServer) wsServer.broadcast(JSON.stringify(lyricStylesSnapshot));
       return;
     } else if (kind === 'lyricChunk') {
       // 分片累积：按 songId 归并，收齐 chunkCount 片后合成完整歌词。
@@ -438,6 +470,7 @@ function createRemoteServer({
         if (queueSnapshot) client.send(JSON.stringify(queueSnapshot));
         if (windowSnapshot) client.send(JSON.stringify(windowSnapshot));
         if (themeSnapshot) client.send(JSON.stringify(themeSnapshot));
+        if (lyricStylesSnapshot) client.send(JSON.stringify(lyricStylesSnapshot));
         client.onMessage((text) => {
           let command;
           try { command = JSON.parse(text); } catch { return; }
