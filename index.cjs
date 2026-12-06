@@ -196,9 +196,16 @@ module.exports = function activate(api) {
   // 手机上的「播放列表」：队列同样只能在渲染侧读（folium.playback.getQueue 在 client），
   // 这里收下后由 server 存一份并广播给所有手机。
   api.rpc.handle('remote.queue', (payload) => { remote?.ingest('queue', payload); return { ok: Boolean(remote) }; });
+  // 播放列表左侧的封面表：与队列版本绑定，分片合并后由服务器广播给手机。
+  api.rpc.handle('remote.queueCovers', (payload) => { remote?.ingest('queueCovers', payload); return { ok: Boolean(remote) }; });
   // 电脑端主窗口的「穿透 / 置顶」：开关本身在渲染侧（那里才拿得到宿主的窗口桥），
   // 这里只负责把渲染侧读到的真值广播给手机。
   api.rpc.handle('remote.window', (payload) => { remote?.ingest('window', payload); return { ok: Boolean(remote) }; });
+  // 主题、在线搜索与歌词样式也由渲染侧采集：这三个 rpc.handle 之前漏注册，
+  // 手机点搜索 / 打开样式只会看到「没反应」或「正在读取」，所以和 state / queue 一样在这里登记。
+  api.rpc.handle('remote.theme', (payload) => { remote?.ingest('theme', payload); return { ok: Boolean(remote) }; });
+  api.rpc.handle('remote.omni', (payload) => { remote?.ingest('omni', payload); return { ok: Boolean(remote) }; });
+  api.rpc.handle('remote.lyricStyles', (payload) => { remote?.ingest('lyricStyles', payload); return { ok: Boolean(remote) }; });
 
   // 整页遥控区用这些接口：读取状态、刷新配对码、开关服务器、改端口、撤销设备。
   api.rpc.handle('remote.status', async () => { await remoteReady; return remoteStatus(); });

@@ -120,6 +120,8 @@ function createRemoteServer({
   let startError = '';
   /** 最近一次播放队列（手机「播放列表」页）。单独存，新连接进来直接给一份。 */
   let queueSnapshot = null;
+  /** 队列左侧封面缩略图（按队列版本合并的分片表）。单独存，新连接进来直接给一份。 */
+  let queueCoversSnapshot = null;
   /** 电脑端主窗口的「穿透 / 置顶」开关。单独存，新连接进来先补一份。 */
   let windowSnapshot = null;
   /** 宿主主题（--folium-accent 等手机端「主题跟随」用）。单独存，新连接进来先补一份。 */
@@ -132,6 +134,15 @@ function createRemoteServer({
   const lyricChunks = new Map();
 
   const onlineCount = () => (wsServer ? wsServer.clients.size : 0);
+
+  /** 封面代理白名单：当前歌曲、当前队列与最近一次搜索结果里出现过的封面地址。 */
+  const isAllowedCover = (target) => {
+    if (!target) return false;
+    if (target === snapshot?.coverUrl) return true;
+    const covers = queueCoversSnapshot?.covers || {};
+    if (Object.values(covers).includes(target)) return true;
+    return (omniSnapshot?.results || []).some((song) => song?.c === target);
+  };
 
   /** 当前有活连接的 tokenHash：面板据此把设备标成「在线 / 离线」。 */
   const onlineTokens = () => {
@@ -214,6 +225,20 @@ function createRemoteServer({
       };
       if (wsServer) wsServer.broadcast(JSON.stringify(queueSnapshot));
       return;
+    } else if (kind === 'queueCovers') {
+      // 封面分片按队列版本合并：同版本的多片叠起来，换版本就从头收。
+      const data = payload && typeof payload === 'object' ? payload : {};
+      const version = String(data.version || '');
+      const previous = queueCoversSnapshot?.version === version ? queueCoversSnapshot.covers : {};
+      const covers = { ...previous };
+      if (data.covers && typeof data.covers === 'object') {
+        for (const [index, url] of Object.entries(data.covers)) {
+          if (/^\d+$/.test(index) && typeof url === 'string' && /^https?:\/\//i.test(url)) covers[index] = url;
+        }
+      }
+      queueCoversSnapshot = { kind: 'queueCovers', version, covers, at: Date.now() };
+      if (wsServer) wsServer.broadcast(JSON.stringify(queueCoversSnapshot));
+      return;
     } else if (kind === 'window') {
       // 主窗口的穿透 / 置顶。宿主没有公开接口后渲染侧只会推 available:false，
       // 这里照旧缓存并广播：协议保留，手机端据此隐藏那两个按钮。
@@ -249,7 +274,15 @@ function createRemoteServer({
         searchId: String(data.searchId || ''),
         query: String(data.query || ''),
         providers: Array.isArray(data.providers) ? data.providers : [],
-        results: Array.isArray(data.results) ? data.results : [],
+        results: Array.isArray(data.results)
+          ? data.results.map((song) => ({
+            i: song?.i,
+            t: String(song?.t ?? ''),
+            a: String(song?.a ?? ''),
+            r: String(song?.r ?? ''),
+            c: String(song?.c ?? ''),
+          }))
+          : [],
         hasMore: data.hasMore === true,
         error: String(data.error || ''),
         at: Date.now(),
@@ -367,10 +400,9 @@ function createRemoteServer({
         sendJson(res, 400, { ok: false, error: 'bad-url' });
         return;
       }
-      // 只代理当前这首歌的封面：宽开的话这里就是「替已配对设备抓任意 http(s) 地址」的开放代理
-      // （SSRF——内网地址、云元数据都能探）。手机端本来就只拿 state 帧里 song.coverUrl 来请求，
-      // 收敛到等值比对不损失任何功能。
-      if (target !== snapshot?.song?.coverUrl) {
+      // 只代理电脑端明确给过的封面地址：当前歌曲、当前队列、最近一次在线搜索结果。
+      // 宽开的话这里就是「替已配对设备抓任意 http(s) 地址」的开放代理（SSRF——内网地址、云元数据都能探）。
+      if (!isAllowedCover(target)) {
         sendJson(res, 403, { ok: false, error: 'cover-not-current' });
         return;
       }
@@ -468,6 +500,7 @@ function createRemoteServer({
         client.send(JSON.stringify(snapshot || { kind: 'state', song: null, state: 'stopped', position: 0, duration: 0, lyrics: [] }));
         client.send(JSON.stringify(configPayload()));
         if (queueSnapshot) client.send(JSON.stringify(queueSnapshot));
+        if (queueCoversSnapshot) client.send(JSON.stringify(queueCoversSnapshot));
         if (windowSnapshot) client.send(JSON.stringify(windowSnapshot));
         if (themeSnapshot) client.send(JSON.stringify(themeSnapshot));
         if (lyricStylesSnapshot) client.send(JSON.stringify(lyricStylesSnapshot));
