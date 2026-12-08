@@ -23,8 +23,10 @@ const STRINGS = {
     brand: 'Folia 遥控',
     opening: '正在打开「Folia 遥控」App…',
     openingHint: '如果手机上装了配套 App，它会自己跳出来并完成配对。',
-    installTitle: '没检测到「Folia 遥控」App',
-    installHint: '装上之后再扫一次这张二维码（或在 App 里扫），就会自动配对。',
+    installTitle: '没有自动打开「Folia 遥控」？',
+    // 不能硬说「没装」：Chrome 不允许页面在没有用户操作时跳转自定义 scheme，
+    // 装了 App 也可能拉不起来。所以把两种情况都写出来，并指向下面那个按钮。
+    installHint: '可能是没装，也可能是浏览器拦住了自动跳转。装好后点下面的按钮再试一次。',
     downloadLabel: '下载配套 App（最新版）',
     android: 'Android 版',
     ios: 'iPhone / iPad 版',
@@ -45,8 +47,8 @@ const STRINGS = {
     brand: 'Folia Remote',
     opening: 'Opening the Folia Remote app…',
     openingHint: 'If the app is installed it opens by itself and pairs right away.',
-    installTitle: 'The Folia Remote app was not found',
-    installHint: 'Install it, then scan this QR code again (or scan from inside the app) to pair.',
+    installTitle: 'The app did not open by itself?',
+    installHint: 'It may not be installed, or the browser blocked the jump. After installing, press the button below to try again.',
     downloadLabel: 'Download the app (latest)',
     android: 'Android',
     ios: 'iPhone / iPad',
@@ -180,7 +182,7 @@ const pairPageHtml = ({ lang = 'zh' } = {}) => {
   if (!code) {
     // 没配对码（比如有人手打 /pair 进来）：不能拉起 App 配对，直接把下载卡片给出来。
     statusText.textContent = S.noCode;
-    statusHint.textContent = '';
+    statusHint.classList.add('hidden');
     install.classList.remove('hidden');
   }
 
@@ -222,8 +224,9 @@ const pairPageHtml = ({ lang = 'zh' } = {}) => {
     setTimeout(function () {
       if (!launched && document.visibilityState !== 'hidden') {
         install.classList.remove('hidden');
-        statusText.textContent = S.installTitle;
-        statusHint.textContent = '';
+        // 标题在卡片里，顶上的状态行整行收掉，否则只剩一个孤零零的绿点。
+        document.getElementById('status').classList.add('hidden');
+        statusHint.classList.add('hidden');
       }
     }, 1500);
   }

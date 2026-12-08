@@ -244,8 +244,9 @@ export const createDeviceList = ({ t, toast, onRevoke, onDisconnect, onNote }) =
       if (device.appVersion) bits.push(`${t('remote.appVersion')} ${device.appVersion}`);
       setText(row.meta, bits.join(' · '));
 
-      // 断开只对「在线 / 暂歇」有意义：离线时没有 socket 可关。
-      row.disconnectButton.disabled = connection === 'offline';
+      // 断开只对「在线 / 暂歇」有意义：离线时没有 socket 可关，按钮干脆不显示，
+      // 免得用户对着一个按不动的灰色按钮猜「为什么不让我点」。
+      row.disconnectButton.style.display = connection === 'offline' ? 'none' : '';
 
       // 顺序跟着电脑端的设备表走（按配对时间）。已经是这一格就不动，免得每轮都触发重排。
       const target = root.children[index] ?? null;

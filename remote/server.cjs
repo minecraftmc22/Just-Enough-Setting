@@ -44,7 +44,10 @@ const sendHtml = (res, html) => {
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store',
     'Content-Length': data.length,
-    'Content-Security-Policy': "default-src 'self'; img-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+    // frame-src 必须放开 fmp:：落地页靠一个隐藏 iframe 去试 `fmp://` 拉起 App，
+    // 不写这条时默认回落到 default-src 'self'，浏览器会直接拦掉这个 frame，
+    // 装了 App 也拉不起来（只能靠用户点「再试一次」的顶层跳转）。
+    'Content-Security-Policy': "default-src 'self'; img-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-src fmp:",
     'Referrer-Policy': 'no-referrer',
   });
   res.end(data);
