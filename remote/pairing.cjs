@@ -42,7 +42,8 @@ const newCode = () => String(crypto.randomInt(0, 1000000)).padStart(6, '0');
  * @param {object} [options.log] `api.log`
  */
 function createPairing({ storage = null, log = null } = {}) {
-  /** @type {Array<{tokenHash:string, deviceName:string, pairedAt:number, lastSeen:number, ip:string}>} */
+  /** @type {Array<{tokenHash:string, deviceName:string, note?:string, pairedAt:number, lastSeen:number,
+   *   ip:string, platform?:string, osVersion?:string, appVersion?:string, infoAt?:number}>} */
   let devices = [];
   let code = newCode();
   let codeExpiresAt = Date.now() + CODE_TTL_MS;
@@ -152,11 +153,51 @@ function createPairing({ storage = null, log = null } = {}) {
     devices: devices.map((device) => ({
       tokenHash: device.tokenHash,
       deviceName: device.deviceName,
+      // 备注只在本机面板上有意义：给设备起个认得出的名字，配对记录本身不动。
+      note: device.note || '',
       pairedAt: device.pairedAt,
       lastSeen: device.lastSeen,
       ip: device.ip || '',
+      // 手机连上时报的系统 / App 版本（旧版手机不上报时是空串，面板就不显示这一段）。
+      platform: device.platform || '',
+      osVersion: device.osVersion || '',
+      appVersion: device.appVersion || '',
+      infoAt: device.infoAt || 0,
     })),
   });
+
+  /**
+   * 记下手机报上来的平台与版本：纯展示信息，不参与鉴权。
+   *
+   * 只在真的变了的时候落盘——手机每重连一次都会报同一份，没必要每次都写 storage。
+   */
+  const noteDeviceInfo = (tokenHash, source = {}) => {
+    const device = devices.find((item) => item.tokenHash === tokenHash);
+    if (!device) return false;
+    const platform = String(source.platform || '').trim().slice(0, 24);
+    const osVersion = String(source.osVersion || '').trim().slice(0, 40);
+    const appVersion = String(source.appVersion || '').trim().slice(0, 32);
+    let changed = false;
+    if (platform && device.platform !== platform) { device.platform = platform; changed = true; }
+    if (osVersion && device.osVersion !== osVersion) { device.osVersion = osVersion; changed = true; }
+    if (appVersion && device.appVersion !== appVersion) { device.appVersion = appVersion; changed = true; }
+    if (!changed) return false;
+    device.infoAt = Date.now();
+    persist();
+    return true;
+  };
+
+  /** 设备备注：空串表示清掉。返回 false 只表示「没有这台设备」。 */
+  const setNote = (tokenHash, note) => {
+    const device = devices.find((item) => item.tokenHash === tokenHash);
+    if (!device) return false;
+    const next = String(note ?? '').trim().slice(0, 40);
+    if ((device.note || '') === next) return true;
+    if (next) device.note = next;
+    else delete device.note;
+    persist();
+    return true;
+  };
 
   const setEnabled = (value) => {
     enabled = Boolean(value);
@@ -171,7 +212,7 @@ function createPairing({ storage = null, log = null } = {}) {
   };
 
   /** 校验配对码 + 签发 token。一张码只能用一次，用完立刻换新的一张给下一台设备。 */
-  const pair = (candidate, deviceName, ip = '') => {
+  const pair = (candidate, deviceName, ip = '', source = {}) => {
     const now = Date.now();
     const peer = peerOf(ip);
     // 退避中的来源直接拒绝：码对不对都不看，猜码的速度被压到退避节奏上。
@@ -198,6 +239,11 @@ function createPairing({ storage = null, log = null } = {}) {
       pairedAt: now,
       lastSeen: now,
       ip: peer.slice(0, 48),
+      // 配对请求里顺手带上来的版本信息：面板一配上就能显示，不用等第一次 WS 连接。
+      platform: String(source.platform || '').trim().slice(0, 24),
+      osVersion: String(source.osVersion || '').trim().slice(0, 40),
+      appVersion: String(source.appVersion || '').trim().slice(0, 32),
+      infoAt: now,
     });
     // 配完就换一张新码，而不是清空。
     // 清空的话面板上是一片「—— —— ——」，第二台手机再扫旧码必然失败，看起来就像
@@ -237,6 +283,7 @@ function createPairing({ storage = null, log = null } = {}) {
 
   return {
     info, regenerate, setEnabled, setPort, pair, verify, revoke, deviceCount, ready,
+    noteDeviceInfo, setNote,
     get enabled() { return enabled; },
     get port() { return port; },
   };

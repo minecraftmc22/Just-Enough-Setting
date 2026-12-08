@@ -198,6 +198,18 @@ export const createRemoteSection = ({ folium, t, toast }) => {
       if (result?.status) renderDeviceList(result.status.devices);
       return Boolean(result?.ok);
     },
+    // 断开连接（保留配对）：手机端会收到 kind=disconnected，停在未连接等用户手动连回来。
+    onDisconnect: async (tokenHash) => {
+      const result = await rpc('remote.disconnect', tokenHash);
+      if (result?.status) renderDeviceList(result.status.devices);
+      return { ok: Boolean(result?.ok), closed: Number(result?.closed) || 0 };
+    },
+    // 备注：只写电脑端设备表，不动 token；返回后按新表重画，备注立刻出现在行里。
+    onNote: async (tokenHash, note) => {
+      const result = await rpc('remote.note', { tokenHash, note });
+      if (result?.status) renderDeviceList(result.status.devices);
+      return Boolean(result?.ok);
+    },
   });
   const deviceBlock = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' }, devices.root, devices.empty);
   const devicesTitle = el('div', { fontSize: '12px', fontWeight: '600', marginTop: '6px' }, t('remote.devices'));

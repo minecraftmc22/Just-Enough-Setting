@@ -271,6 +271,27 @@ module.exports = function activate(api) {
     return { ok, status: remoteStatus() };
   });
 
+  // 断开某台设备的连接（保留配对）：先告诉手机「是电脑端断的」，再关 socket。
+  // 手机端收到 kind=disconnected 会停在未连接，不会立刻自己重连回来。
+  api.rpc.handle('remote.disconnect', async (tokenHash) => {
+    if (!remote || typeof tokenHash !== 'string' || !tokenHash) {
+      return { ok: false, status: remoteStatus() };
+    }
+    await remoteReady;
+    const closed = remote.disconnectDevice(tokenHash);
+    return { ok: true, closed, status: remoteStatus() };
+  });
+
+  // 设备备注：只写本机设备表，不动 token / 配对关系。
+  api.rpc.handle('remote.note', async (payload) => {
+    if (!remote || !payload || typeof payload.tokenHash !== 'string' || !payload.tokenHash) {
+      return { ok: false, status: remoteStatus() };
+    }
+    await remoteReady;
+    const ok = remote.setNote(payload.tokenHash, payload.note);
+    return { ok, status: remoteStatus() };
+  });
+
   // 停用时把长连接关掉。`api.onDispose` 与 activate 返回的函数都会走到这里（宿主两条都认），
   // 所以用一次性开关兜住，别让 connector.dispose 跑第二遍。
   // （Folium 1.5 把这一步叫 `api.lifecycle.onDeactivate`，Folium 2 起没有这个名字了。）

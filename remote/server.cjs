@@ -407,7 +407,12 @@ function createRemoteServer({
     if (pathname === '/api/pair' && req.method === 'POST') {
       try {
         const body = await readJson(req);
-        const result = pairing.pair(body.code, body.deviceName, req.socket?.remoteAddress || '');
+        // 版本信息一并收下：面板上「这台手机是什么系统、App 哪个版本」配对完就能看到。
+        const result = pairing.pair(body.code, body.deviceName, req.socket?.remoteAddress || '', {
+          platform: body.platform,
+          osVersion: body.osVersion,
+          appVersion: body.appVersion,
+        });
         if (!result.ok) {
           // 退避中的来源回 429 并带上冷却时长，其他失败照旧 401——
           // 手机端只看 ok/error，多出的字段不影响任何现有客户端。
@@ -539,6 +544,13 @@ function createRemoteServer({
         }
         client.meta.deviceName = device.deviceName;
         client.meta.tokenHash = device.tokenHash;
+        // 手机连上时会在查询串里带上 App 版本 / 平台 / 系统版本（模组 1.8.1+）。
+        // 记进设备表后，面板上离线也能看到「最后上报的是哪个版本」。
+        pairing.noteDeviceInfo(device.tokenHash, {
+          platform: url.searchParams.get('pl'),
+          osVersion: url.searchParams.get('os'),
+          appVersion: url.searchParams.get('pv'),
+        });
         // 一连上就先记一笔活跃：之后即使它被系统冻结、pong 停了，宽限期也从这算起。
         touchToken(device.tokenHash);
         // 新连接先发一份全量快照 + 当前配置，随后靠广播。
@@ -612,8 +624,30 @@ function createRemoteServer({
     }
   };
 
+  /**
+   * 断开某台设备的连接，但**保留配对**。
+   *
+   * 和 revoke 的区别：那条会删掉 token（手机得重新扫码才能回来），这条只是把它请下线——
+   * 先发一条 kind=disconnected 告诉手机「是电脑端断的，别马上重连」，再关 socket。
+   * 手机端收到后停在未连接，用户手动点「连接」还能直接连回来。
+   */
+  const disconnectDevice = (tokenHash) => {
+    if (!wsServer || !tokenHash) return 0;
+    let closed = 0;
+    for (const client of [...wsServer.clients]) {
+      if (client.meta.tokenHash !== tokenHash) continue;
+      client.send(JSON.stringify({ kind: 'disconnected', reason: 'by-host' }));
+      client.close();
+      closed += 1;
+    }
+    return closed;
+  };
+
   return {
     ingest, status, start, stop, setConfig,
+    disconnectDevice,
+    /** 设备备注（面板「备注」按钮）。 */
+    setNote: (tokenHash, note) => pairing.setNote(tokenHash, note),
     /** 配置恢复完成的信号：主进程要按恢复后的 enabled 决定是否 listen。 */
     ready: pairing.ready,
     // 换码后回一份完整状态：只回 pairing.info() 的话，面板会拿着「没有 online 字段」的设备表

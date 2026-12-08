@@ -16,7 +16,10 @@
 // 会丢掉查询串，改完代码重载模组时会命中旧模块。详见 client.mjs 顶部说明。
 const VERSION = new URL(import.meta.url).search;
 
-const { CONFIG_FILE_NAME, PRESETS, PHONE_TARGETS } = await import(`../lib/config.mjs${VERSION}`);
+const {
+  MOD_VERSION, PHONE_TARGETS, PRESETS,
+  compareVersion, configFileName, diffConfig, parseConfig,
+} = await import(`../lib/config.mjs${VERSION}`);
 const { createTranslator, pickLabel } = await import(`../lib/i18n.mjs${VERSION}`);
 const {
   TOKENS, copyText, createButton, createButtonRow, createConfirmButton, createDisclosure,
@@ -338,13 +341,49 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
   // ---------------------------------------------------------------- 导入 / 导出
   const ioSection = createDisclosure(t('group.io'));
   const exportArea = createTextarea({ value: controller.getConfigText(), rows: 7, readOnly: true });
+  const exportInfo = el('div', { fontSize: '10px', opacity: TOKENS.muted });
   const importArea = createTextarea({ value: '', rows: 4, placeholder: t('action.importHint') });
   const fileInput = el('input');
   fileInput.type = 'file';
   fileInput.accept = '.json,application/json';
   fileInput.style.display = 'none';
 
+  const formatBytes = (bytes) => (bytes < 1024
+    ? `${bytes} B`
+    : `${(bytes / 1024).toFixed(1)} KB`);
+
+  /**
+   * 刷新导出框：展开这一块、点复制、导入完都重新生成一次。
+   *
+   * 原来只在点「复制」时才取最新配置——用户改完设置直接展开区块看到的是旧文本，
+   * 复制走的是新的，两边对不上。
+   */
+  const refreshExport = () => {
+    exportArea.value = controller.getConfigText();
+    exportInfo.textContent = t('io.exportInfo', {
+      version: MOD_VERSION,
+      size: formatBytes(new Blob([exportArea.value]).size),
+    });
+  };
+
+  /**
+   * 导入：先解析 + 对比，再写入。失败给出具体原因（JSON 坏了 / 根节点不是对象），
+   * 成功给出「改了几栏编排、几个选项」——不然一份和现在一样的配置导进去，
+   * 用户会以为按钮没反应。
+   */
   const applyImport = (text) => {
+    if (!String(text || '').trim()) {
+      toast(t('io.emptyInput'), 'error');
+      return false;
+    }
+    let parsed;
+    try {
+      parsed = parseConfig(text);
+    } catch (error) {
+      toast(`${t('message.importFailed')}: ${error?.message ?? error}`, 'error');
+      return false;
+    }
+    const { layoutTargets, optionKeys } = diffConfig(parsed, controller.getConfig());
     try {
       controller.importConfigText(text);
     } catch (error) {
@@ -352,14 +391,27 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
       return false;
     }
     renderFromConfig(controller.getConfig());
-    toast(t('message.imported'), 'success');
+    refreshExport();
+
+    const changed = layoutTargets.length + optionKeys.length;
+    const summary = changed
+      ? t('io.importSummary', { layout: layoutTargets.length, options: optionKeys.length })
+      : t('io.importNoChange');
+    // 来自更新的模组版本：可能有不认识的字段。归一化会兜住，这里只提醒一句。
+    const fromVersion = String(parsed?.meta?.modVersion || '');
+    toast(
+      fromVersion && compareVersion(fromVersion, MOD_VERSION) > 0
+        ? `${summary} · ${t('io.importFromNewer', { version: fromVersion })}`
+        : summary,
+      'success',
+    );
     return true;
   };
 
   const copyButton = createButton({
     label: t('action.copy'),
     onClick: async () => {
-      exportArea.value = controller.getConfigText();
+      refreshExport();
       const copied = await copyText(exportArea.value, exportArea);
       toast(copied ? t('message.copied') : t('message.copyFailed'), copied ? 'success' : 'error');
     },
@@ -368,12 +420,14 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
   const downloadButton = createButton({
     label: t('action.download'),
     onClick: () => {
-      const blob = new Blob([controller.getConfigText()], { type: 'application/json' });
+      refreshExport();
+      const blob = new Blob([exportArea.value], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       // 下载锚点放在自己的容器里点：模组不去碰容器以外的宿主 DOM。
       const anchor = el('a');
       anchor.href = url;
-      anchor.download = CONFIG_FILE_NAME;
+      // 文件名带上版本与日期：连着导几份不会互相覆盖，也一眼看得出是哪台机器的哪一版。
+      anchor.download = configFileName();
       anchor.style.display = 'none';
       container.append(anchor);
       anchor.click();
@@ -412,6 +466,7 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
     onConfirm: () => {
       commitLocal(() => controller.resetConfig());
       renderFromConfig(controller.getConfig());
+      refreshExport();
       toast(t('message.reset'), 'success');
     },
   });
@@ -419,10 +474,16 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
   ioSection.body.append(
     el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('action.importHint')),
     exportArea,
+    exportInfo,
     createButtonRow(copyButton, downloadButton),
     importArea,
     createButtonRow(importButton, pickButton, resetButton, fileInput),
   );
+  // 展开时重算一次导出文本：收起期间改过的设置也能立刻反映出来。
+  ioSection.root.addEventListener('toggle', () => {
+    if (ioSection.root.open) refreshExport();
+  });
+  refreshExport();
   contentHost.append(ioSection.root);
 
   // ---------------------------------------------------------------- 诊断
