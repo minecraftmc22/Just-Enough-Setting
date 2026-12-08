@@ -292,6 +292,20 @@ module.exports = function activate(api) {
     return { ok, status: remoteStatus() };
   });
 
+  // 配套 App 的下载地址：安卓 / 苹果各自最新的 GitHub Release。
+  // 面板上的「手机配套 APP 下载」用这条；手机扫二维码后打开的那个落地页走
+  // 服务器自己的 /api/app-download（同一份缓存），不经过 rpc。
+  api.rpc.handle('remote.appLinks', async (payload) => {
+    const fallback = {
+      android: { version: '', tag: '', url: 'https://github.com/minecraftmc22/folia-remote/releases/latest', apkUrl: '' },
+      ios: { version: '', tag: '', url: 'https://github.com/minecraftmc22/folia-remote/releases?q=ios-', apkUrl: '' },
+      fetchedAt: 0,
+    };
+    if (!remote) return { ok: false, error: remoteLoadFailure, ...fallback };
+    const links = await remote.refreshAppLinks(payload?.force === true);
+    return { ok: true, ...links };
+  });
+
   // 停用时把长连接关掉。`api.onDispose` 与 activate 返回的函数都会走到这里（宿主两条都认），
   // 所以用一次性开关兜住，别让 connector.dispose 跑第二遍。
   // （Folium 1.5 把这一步叫 `api.lifecycle.onDeactivate`，Folium 2 起没有这个名字了。）

@@ -14,9 +14,15 @@ const { createDeviceList } = await import(`./devices.mjs${VERSION}`);
 
 const STATUS_POLL_MS = 1500;
 
-/** 组装给手机 App 扫的短 URI：fmp://host:port/code（短到 QR 单块即可容纳）。 */
+/** 组装给手机扫的二维码内容：http://host:port/pair#code。
+ *
+ * 以前编码的是 `fmp://host:port/code`：配套 App 自带的扫码器认，但系统相机 / 微信 / 支付宝
+ * 扫出来只是一段没人认得的文本，用户根本不知道下一步做什么。改成 http 地址后任何扫码器都能
+ * 打开一个落地页：页面先尝试用 fmp:// 把 App 拉起来，拉不起来就给下载按钮与配对码。
+ * 配套 App 的扫码器同样认这个地址（解析出 host/port/code 直接配对）。
+ */
 const pairUri = (status) => (status && status.host && status.port && status.code
-  ? `fmp://${status.host}:${status.port}/${status.code}`
+  ? `http://${status.host}:${status.port}/pair#${status.code}`
   : '');
 
 export const createRemoteSection = ({ folium, t, toast }) => {
@@ -121,6 +127,84 @@ export const createRemoteSection = ({ folium, t, toast }) => {
 
   const pairRow = el('div', { display: 'flex', flexWrap: 'wrap', gap: '18px', alignItems: 'flex-start' },
     qrWrap, codeWrap);
+
+  // ---- 手机配套 APP 下载 ----
+  //
+  // 手机上没装 App 的时候，扫码只能在浏览器里看到配对说明；这个按钮让用户直接在电脑上
+  // 拿到对应系统的最新版 Release。地址由 main 侧查 GitHub（6 小时缓存，查不到退回 Releases 页），
+  // 打开浏览器交给宿主处理（`<a target="_blank">`，模组不碰 window.electron 这类私有桥）。
+  const REPO_PAGE = 'https://github.com/minecraftmc22/folia-remote';
+  const appLinks = { android: null, ios: null, fetchedAt: 0 };
+  let appLinksPending = false;
+
+  const openExternal = (url) => {
+    if (!url) return;
+    const anchor = el('a', { display: 'none' });
+    anchor.href = url;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+  };
+
+  const versionLabel = (entry) => (entry && entry.version ? ` · v${entry.version}` : '');
+
+  const downloadRow = el('div', { display: 'none', flexWrap: 'wrap', gap: '8px', alignItems: 'center' });
+  const downloadHint = el('div', {
+    display: 'none', fontSize: '11px', opacity: TOKENS.muted, lineHeight: '1.45',
+  }, t('remote.downloadHint'));
+
+  /** 两个按钮按拿到的最新版本重画：版本号变了才看得出「点下去是最新版」。 */
+  const renderDownloads = () => {
+    downloadRow.replaceChildren(
+      createButton({
+        label: `${t('remote.downloadAndroid')}${versionLabel(appLinks.android)}`,
+        onClick: () => openExternal(appLinks.android?.url || `${REPO_PAGE}/releases/latest`),
+      }),
+      createButton({
+        label: `${t('remote.downloadIos')}${versionLabel(appLinks.ios)}`,
+        onClick: () => openExternal(appLinks.ios?.url || `${REPO_PAGE}/releases?q=ios-`),
+      }),
+      createButton({
+        label: t('remote.downloadAll'),
+        title: t('remote.downloadAllHint'),
+        onClick: () => openExternal(`${REPO_PAGE}/releases`),
+      }),
+    );
+  };
+
+  const loadAppLinks = async () => {
+    if (appLinksPending) return;
+    appLinksPending = true;
+    const result = await rpc('remote.appLinks');
+    appLinksPending = false;
+    if (result?.android) appLinks.android = result.android;
+    if (result?.ios) appLinks.ios = result.ios;
+    appLinks.fetchedAt = Number(result?.fetchedAt) || 0;
+    renderDownloads();
+    // 两个平台都没查到版本号 = 没连上 GitHub；按钮仍然能点（退回 Releases 页面），但要说明白。
+    if (!appLinks.android?.version && !appLinks.ios?.version) {
+      toast(t('remote.downloadFallback'), 'error');
+    }
+  };
+
+  let downloadsShown = false;
+  const downloadButton = createButton({
+    label: t('remote.downloadApp'),
+    title: t('remote.downloadAppHint'),
+    onClick: async () => {
+      downloadsShown = !downloadsShown;
+      downloadRow.style.display = downloadsShown ? 'flex' : 'none';
+      downloadHint.style.display = downloadsShown ? 'block' : 'none';
+      downloadButton.textContent = downloadsShown ? t('remote.downloadAppHide') : t('remote.downloadApp');
+      if (downloadsShown) await loadAppLinks();
+    },
+  });
+  renderDownloads();
+
+  const downloadBlock = el('div', { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '2px' },
+    downloadButton, downloadRow, downloadHint);
 
   // ---- 端口设置 ----
   //
@@ -321,6 +405,7 @@ export const createRemoteSection = ({ folium, t, toast }) => {
     el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('remote.manualHint')),
     addressRow,
     pairRow,
+    downloadBlock,
     portRow,
     devicesTitle,
     deviceBlock,

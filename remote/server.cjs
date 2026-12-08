@@ -22,6 +22,8 @@ const http = require('node:http');
 const os = require('node:os');
 const { createPairing } = require('./pairing.cjs');
 const { createDiscovery } = require('./discovery.cjs');
+const { createAppLinks } = require('./app-links.cjs');
+const { pairPageHtml } = require('./pair-page.cjs');
 const ws = require('./ws.cjs');
 
 const JSON_TYPE = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
@@ -30,6 +32,31 @@ const sendJson = (res, status, body) => {
   const data = Buffer.from(JSON.stringify(body), 'utf8');
   res.writeHead(status, { ...JSON_TYPE, 'Content-Length': data.length });
   res.end(data);
+};
+
+/**
+ * 落地页（扫码后用手机浏览器打开的那一张）。只放行内联样式/脚本与同源请求：
+ * 页面不需要任何外部资源，把口子收窄一点，这张码被谁扫到都只是张只读的配对说明。
+ */
+const sendHtml = (res, html) => {
+  const data = Buffer.from(html, 'utf8');
+  res.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': data.length,
+    'Content-Security-Policy': "default-src 'self'; img-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+    'Referrer-Policy': 'no-referrer',
+  });
+  res.end(data);
+};
+
+/** 手机浏览器给什么语言就用什么语言；没带、或者只给了 `*`（脚本 / curl）时按中文。 */
+const langOf = (req) => {
+  const header = String(req.headers['accept-language'] || '').trim();
+  if (!header) return 'zh';
+  if (/zh/i.test(header)) return 'zh';
+  // 明确是某个具体语言（en-US、ja 之类）才用英文；`*` 这种通配按中文——这个模组的用户以中文为主。
+  return /^[a-z]{2}/i.test(header) ? 'en' : 'zh';
 };
 
 const readJson = (req, limitBytes = 8192) => new Promise((resolve, reject) => {
@@ -110,6 +137,9 @@ function createRemoteServer({
   api, log = null, onCommand = null, onConfigApply = null, appName = '', appVersion = '',
 }) {
   const pairing = createPairing({ storage: api?.storage, log });
+  // 配套 App 的下载地址（GitHub Releases 最新版，安卓 / iOS 各一个）。缓存在 api.storage 里，
+  // 面板上的下载按钮与扫码落地页共用同一份结果。
+  const appLinks = createAppLinks({ storage: api?.storage, log });
   let server = null;
   let wsServer = null;
   let discovery = null;
@@ -282,6 +312,21 @@ function createRemoteServer({
       queueCoversSnapshot = { kind: 'queueCovers', version, covers, at: Date.now() };
       if (wsServer) wsServer.broadcast(JSON.stringify(queueCoversSnapshot));
       return;
+    } else if (kind === 'queuePage') {
+      // 播放列表翻页（模组 1.8.2+）：手机滑到已加载的末尾再要下 500 首。
+      // 这是一次请求的应答，不进 queueSnapshot——新连接仍然先拿第一页，随后自己按需翻页。
+      const data = payload && typeof payload === 'object' ? payload : {};
+      if (wsServer) {
+        wsServer.broadcast(JSON.stringify({
+          kind: 'queuePage',
+          version: String(data.version || ''),
+          offset: Number(data.offset) || 0,
+          items: Array.isArray(data.items) ? data.items : [],
+          length: Number(data.length) || 0,
+          at: Date.now(),
+        }));
+      }
+      return;
     } else if (kind === 'window') {
       // 主窗口的穿透 / 置顶。宿主没有公开接口后渲染侧只会推 available:false，
       // 这里照旧缓存并广播：协议保留，手机端据此隐藏那两个按钮。
@@ -400,6 +445,33 @@ function createRemoteServer({
     // 健康检查不需要鉴权，方便手机/脚本确认服务在线。
     if (pathname === '/api/health' && req.method === 'GET') {
       sendJson(res, 200, { ok: true, service: 'folia-remote', online: onlineCount() });
+      return;
+    }
+
+    // 二维码落地页：二维码编码的是 http://host:port/pair#code，系统相机 / 微信扫了会打开它。
+    // 页面先尝试 fmp:// 拉起配套 App，拉不起来就给出下载按钮（见 pair-page.cjs）。
+    // 不需要鉴权：里面没有任何设备信息，配对码只在 URL 的 #片段里（不会发到这台服务器）。
+    if ((pathname === '/pair' || pathname === '/pair/') && req.method === 'GET') {
+      sendHtml(res, pairPageHtml({ lang: langOf(req) }));
+      return;
+    }
+
+    // 落地页与面板上的下载按钮共用：安卓 / iOS 各自最新的 Release 地址。
+    // 查 GitHub 可能慢（大陆直连常失败），所以先给缓存、后台再刷新。
+    if (pathname === '/api/app-download' && req.method === 'GET') {
+      const links = await appLinks.refresh();
+      sendJson(res, 200, {
+        ok: true,
+        android: links.android,
+        ios: links.ios,
+        fetchedAt: links.fetchedAt,
+      });
+      return;
+    }
+
+    // 浏览器默认会来要图标：给个空的，省得在日志里刷 404。
+    if (pathname === '/favicon.ico' && req.method === 'GET') {
+      res.writeHead(204).end();
       return;
     }
 
@@ -648,6 +720,9 @@ function createRemoteServer({
     disconnectDevice,
     /** 设备备注（面板「备注」按钮）。 */
     setNote: (tokenHash, note) => pairing.setNote(tokenHash, note),
+    /** 配套 App 的下载地址（面板上的「手机配套 APP 下载」用；落地页走 HTTP 那条路）。 */
+    appLinks: () => appLinks.links(),
+    refreshAppLinks: (force = false) => appLinks.refresh({ force: Boolean(force) }),
     /** 配置恢复完成的信号：主进程要按恢复后的 enabled 决定是否 listen。 */
     ready: pairing.ready,
     // 换码后回一份完整状态：只回 pairing.info() 的话，面板会拿着「没有 online 字段」的设备表
