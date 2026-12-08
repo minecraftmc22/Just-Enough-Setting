@@ -133,7 +133,55 @@ function createRemoteServer({
   /** 歌词分片累积：songId -> Map<chunkIndex, lines[]>。收齐后合成一条 state 广播。 */
   const lyricChunks = new Map();
 
-  const onlineCount = () => (wsServer ? wsServer.clients.size : 0);
+  const onlineCount = () => onlineTokens().size;
+
+  /**
+   * 断线宽限：手机锁屏 / 进后台后，厂商 ROM 会把进程连网络一起冻住（实测静默 88~120 秒），
+   * 这期间一个帧都发不出来，socket 还会被系统 abort。如果只按「活连接」判在线，面板会在
+   * 整段冻结期里显示「设备已离线」，而它其实只是睡着了。
+   * 所以改成「活连接，或宽限期内有过动静」——宽限取 150 秒，覆盖实测冻结时长并留余量。
+   */
+  const ONLINE_GRACE_MS = 150_000;
+
+  /** tokenHash -> 最后一次确认它还活着的时间（WS 帧 / pong / 带 token 的 HTTP 请求）。 */
+  const lastSeenByToken = new Map();
+  const touchToken = (tokenHash, at = Date.now()) => {
+    if (!tokenHash || !Number.isFinite(at) || at <= 0) return;
+    if (at > (lastSeenByToken.get(tokenHash) || 0)) lastSeenByToken.set(tokenHash, at);
+  };
+
+  /** 当前真的挂着连接（且没被心跳判死）的 tokenHash。 */
+  const liveTokens = () => {
+    const set = new Set();
+    if (!wsServer) return set;
+    for (const client of wsServer.clients) {
+      const hash = client?.meta?.tokenHash;
+      if (!hash || !client.isOpen()) continue;
+      set.add(hash);
+      touchToken(hash, Math.max(client.meta.lastActivityAt || 0, client.meta.connectedAt || 0));
+    }
+    return set;
+  };
+
+  /** 当前「算在线」的 tokenHash：活连接 + 宽限期内的（面板据此显示在线 / 暂歇 / 离线）。 */
+  const onlineTokens = () => {
+    const set = liveTokens();
+    const now = Date.now();
+    for (const [hash, at] of lastSeenByToken) {
+      if (now - at <= ONLINE_GRACE_MS) set.add(hash);
+    }
+    return set;
+  };
+
+  /** 单台设备的连接状态：online=真的连着，idle=宽限期内（多半是被系统冻结），offline=离线。 */
+  const deviceConnection = (device, live) => {
+    if (live.has(device.tokenHash)) return 'online';
+    const seen = Math.max(
+      Number(device.lastSeen) || 0,
+      lastSeenByToken.get(device.tokenHash) || 0,
+    );
+    return seen > 0 && Date.now() - seen <= ONLINE_GRACE_MS ? 'idle' : 'offline';
+  };
 
   /** 封面代理白名单：当前歌曲、当前队列与最近一次搜索结果里出现过的封面地址。 */
   const isAllowedCover = (target) => {
@@ -144,19 +192,10 @@ function createRemoteServer({
     return (omniSnapshot?.results || []).some((song) => song?.c === target);
   };
 
-  /** 当前有活连接的 tokenHash：面板据此把设备标成「在线 / 离线」。 */
-  const onlineTokens = () => {
-    const set = new Set();
-    if (!wsServer) return set;
-    for (const client of wsServer.clients) {
-      const hash = client?.meta?.tokenHash;
-      if (hash) set.add(hash);
-    }
-    return set;
-  };
-
+  /** 当前算在线的 tokenHash 数：面板顶部的「在线」就是这个，和下面的设备表保持一致。 */
   const status = () => {
     const info = pairing.info();
+    const live = liveTokens();
     const online = onlineTokens();
     return {
       available: !startError,
@@ -165,13 +204,17 @@ function createRemoteServer({
       // 让下面的实际监听端口覆盖它，否则手机扫到的是 0。
       ...info,
       // 设备表补一项 online：面板上「这台手机现在连着没有」比「最后活跃」直观得多。
-      devices: info.devices.map((device) => ({ ...device, online: online.has(device.tokenHash) })),
+      // connection 多给一档 idle：宽限期内没帧（多半是被系统冻结），既不谎报在线也不谎报离线。
+      devices: info.devices.map((device) => {
+        const connection = deviceConnection(device, live);
+        return { ...device, online: connection !== 'offline', connection };
+      }),
       running: Boolean(server && server.listening),
       host: lanAddress(),
       // 全部候选地址：手机连不上时界面可以让用户换一个手输（虚拟网卡常抢在真网卡前面）。
       addresses: lanAddresses().map(({ name, address }) => ({ name, address })),
       port: server && server.listening ? server.address().port : pairing.port,
-      online: onlineCount(),
+      online: online.size,
       // 局域网发现有没有真的在听：绑定失败（防火墙 / 端口被占）时面板能说清楚，
       // 而不是让用户对着「手机搜不到」猜。
       discovery: Boolean(discovery?.running),
@@ -496,6 +539,8 @@ function createRemoteServer({
         }
         client.meta.deviceName = device.deviceName;
         client.meta.tokenHash = device.tokenHash;
+        // 一连上就先记一笔活跃：之后即使它被系统冻结、pong 停了，宽限期也从这算起。
+        touchToken(device.tokenHash);
         // 新连接先发一份全量快照 + 当前配置，随后靠广播。
         client.send(JSON.stringify(snapshot || { kind: 'state', song: null, state: 'stopped', position: 0, duration: 0, lyrics: [] }));
         client.send(JSON.stringify(configPayload()));
@@ -509,6 +554,14 @@ function createRemoteServer({
           try { command = JSON.parse(text); } catch { return; }
           if (command && typeof command === 'object') onCommand?.(command);
         });
+      },
+      // 断开时把最后活跃时间留给在线判定：手机被冻结后 socket 会被系统 abort，
+      // 这不是「用户关掉了 App」，面板先显示「暂歇」，等宽限期过了再算离线。
+      onDisconnect: (client) => {
+        touchToken(
+          client.meta?.tokenHash,
+          Math.max(client.meta?.lastActivityAt || 0, client.meta?.lastPongAt || 0, client.meta?.connectedAt || 0),
+        );
       },
     });
     wsServer.startHeartbeat(10000);

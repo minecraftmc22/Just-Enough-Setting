@@ -53,7 +53,10 @@ function wrapSocket(socket, head) {
   let fragOpcode = 0;
   let messageHandler = null;
   let closeHandler = null;
-  const meta = {};
+  // meta 是给调用方挂信息的（deviceName / tokenHash），顺便记三个时间戳当存活判据：
+  // connectedAt 握手成功、lastActivityAt 收到过任何帧、lastPongAt 收到过 pong。
+  // 手机被系统冻结时这三样都会停，服务端据此知道「它只是睡着了」，而不是真的下线。
+  const meta = { connectedAt: Date.now(), lastActivityAt: Date.now(), lastPongAt: 0 };
 
   const cleanup = () => {
     if (!open) return;
@@ -67,6 +70,7 @@ function wrapSocket(socket, head) {
 
   socket.on('data', (chunk) => {
     if (!open) return;
+    meta.lastActivityAt = Date.now();
     buffer = Buffer.concat([buffer, chunk]);
     try {
       parse();
@@ -121,6 +125,8 @@ function wrapSocket(socket, head) {
         try { socket.write(encodeFrame(OP.PONG, payload)); } catch { /* noop */ }
         break;
       case OP.PONG:
+        // 心跳的回执：这是判断「对面还活着」最可靠的信号，比业务帧稳（暂停时业务帧会静默）。
+        meta.lastPongAt = Date.now();
         break;
       case OP.CLOSE:
         try { socket.write(encodeFrame(OP.CLOSE, Buffer.alloc(0))); } catch { /* noop */ }
@@ -179,9 +185,10 @@ function wrapSocket(socket, head) {
  * @param {import('node:http').Server} server
  * @param {object} options
  * @param {(client:object, req:object)=>void} options.onConnection 新连接回调（在这里做鉴权）
+ * @param {(client:object)=>void} [options.onDisconnect] 连接断开回调（用 meta 记录最后活跃时间）
  * @returns {{clients:Set, broadcast:(text:string)=>void, closeAll:()=>void, startHeartbeat:()=>void, stopHeartbeat:()=>void}}
  */
-function attach(server, { onConnection = null, log = null } = {}) {
+function attach(server, { onConnection = null, onDisconnect = null, log = null } = {}) {
   const clients = new Set();
   let heartbeat = null;
 
@@ -204,7 +211,12 @@ function attach(server, { onConnection = null, log = null } = {}) {
     );
     const client = wrapSocket(socket, head);
     clients.add(client);
-    client.onClose(() => clients.delete(client));
+    client.onClose(() => {
+      clients.delete(client);
+      // 断开时把「最后一次还活着的时间」交出去：手机被冻结后 socket 被系统 abort，
+      // 上层要拿这个时间做在线宽限，否则面板会立刻显示离线。
+      try { onDisconnect?.(client); } catch { /* 用户回调异常不影响清理 */ }
+    });
     try {
       onConnection?.(client, req);
     } catch (error) {
@@ -220,12 +232,30 @@ function attach(server, { onConnection = null, log = null } = {}) {
     for (const client of [...clients]) client.close();
     clients.clear();
   };
+  /**
+   * 心跳：每 intervalMs 发一次 ping，同时清掉「看着连着、其实早就死了」的连接。
+   *
+   * ping 只发不收的时候，被冻结/掉网的手机 socket 会一直赖在 clients 里，面板永远显示在线、
+   * 广播也一直往它身上写——所以这里按 lastActivityAt（任何帧都算，含 pong）判死：
+   * 超过 4 个心跳周期没有任何动静就主动关掉，让上层走「宽限 → 离线」的判定。
+   */
   const startHeartbeat = (intervalMs = 10000) => {
     if (heartbeat) return;
+    const deadAfterMs = intervalMs * 4;
     heartbeat = setInterval(() => {
+      const now = Date.now();
       for (const client of clients) {
-        if (!client.isOpen()) clients.delete(client);
-        else client.ping();
+        if (!client.isOpen()) {
+          clients.delete(client);
+          continue;
+        }
+        const seen = client.meta?.lastActivityAt || client.meta?.connectedAt || 0;
+        if (seen && now - seen > deadAfterMs) {
+          log?.warn?.('remote ws dropped silent client', { deviceName: client.meta?.deviceName, silentMs: now - seen });
+          client.close();
+          continue;
+        }
+        client.ping();
       }
     }, intervalMs);
     heartbeat.unref?.();

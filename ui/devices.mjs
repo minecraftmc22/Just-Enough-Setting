@@ -110,10 +110,18 @@ export const createDeviceList = ({ t, toast, onRevoke }) => {
         rows.set(device.tokenHash, row);
       }
       row.device = device;
-      row.dot.style.background = device.online ? '#30a46c' : 'rgba(127,127,127,0.55)';
+      // connection 由电脑端算好：online=真连着，idle=宽限期内没动静（锁屏被系统冻结，
+      // 别谎报离线），offline=真断了。老版本没有这个字段时退回 online 布尔。
+      const connection = device.connection
+        || (device.online ? 'online' : 'offline');
+      row.dot.style.background = connection === 'online'
+        ? '#30a46c'
+        : connection === 'idle' ? '#d9a05b' : 'rgba(127,127,127,0.55)';
       setText(row.name, device.deviceName || t('remote.deviceUnnamed'));
       setText(row.meta, [
-        device.online ? t('remote.devicesOnline') : t('remote.devicesOffline'),
+        connection === 'online'
+          ? t('remote.devicesOnline')
+          : connection === 'idle' ? t('remote.devicesIdle') : t('remote.devicesOffline'),
         device.ip || '—',
         `${t('remote.lastSeen')} ${formatAgo(device.lastSeen, t)}`,
       ].join(' · '));
