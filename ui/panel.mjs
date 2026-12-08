@@ -27,11 +27,14 @@ const { createSteamSection } = await import(`./steam-section.mjs${VERSION}`);
 const { createFragmentList } = await import(`./fragment-list.mjs${VERSION}`);
 const { createRemoteSection } = await import(`./remote-section.mjs${VERSION}`);
 const { createDevicesSection } = await import(`./devices.mjs${VERSION}`);
-const { createCategoryNav } = await import(`./category-bar.mjs${VERSION}`);
+const { createSectionNav } = await import(`./section-nav.mjs${VERSION}`);
 
 const formatSeconds = (value) => `${value >= 0 ? '+' : ''}${Number(value).toFixed(2)} s`;
 
 const configSignature = (config) => JSON.stringify([config.layout, config.options]);
+
+/** 上次在整页里看的那一栏：重开面板还停在那一栏，不用重新找。 */
+let lastPageCategory = 'remote';
 
 /** 焦点在不在自己这块界面里：在的话，外部改动也只刷新文本，不重建 DOM。 */
 const isFocusedInside = (root) => {
@@ -80,6 +83,13 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
   let renderedSignature = configSignature(state);
   const cleanups = [];
 
+  // 整页改成「导航栏 + 单栏内容」：所有区块先挂到 contentHost，最后由下面的分栏逻辑
+  // 分别搬进各自那一栏。设置面板（variant=section）不分栏，contentHost 直接就是 root。
+  const paged = variant === 'page';
+  const contentHost = paged
+    ? el('div', { display: 'flex', flexDirection: 'column', gap: '12px' })
+    : root;
+
   // 自己写进去的值同步记账，避免 params 回调把它当成外部改动再重建一次 DOM。
   const commitLocal = (action) => {
     action();
@@ -106,13 +116,13 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
   if (variant === 'page') {
     remoteSection = createRemoteSection({ folium, t, toast });
     cleanups.push(() => remoteSection.dispose());
-    root.append(remoteSection.root);
+    contentHost.append(remoteSection.root);
   } else {
     // 设置面板里没有整页那块遥控区（开关、二维码在首页的 JES 页面），但「删掉一台手机」
     // 不该只有整页能做：在模组设置的第一屏挂一个只列设备的区块。
     const devicesSection = createDevicesSection({ folium, t, toast });
     cleanups.push(() => devicesSection.dispose());
-    root.append(devicesSection.root);
+    contentHost.append(devicesSection.root);
   }
 
   // ---------------------------------------------------------------- 接管同意
@@ -159,7 +169,7 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
   }
 
   renderConsent();
-  root.append(consentSection.root);
+  contentHost.append(consentSection.root);
 
   // ---------------------------------------------------------------- 开关
   const switchSpecs = [
@@ -188,7 +198,7 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
   }
   const switchesSection = createSection(t('group.switches'));
   switches.forEach((item) => switchesSection.body.append(item.root));
-  root.append(switchesSection.root);
+  contentHost.append(switchesSection.root);
   syncSwitchGates();
 
   // ---------------------------------------------------------------- 歌词同步
@@ -227,7 +237,7 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
     onChange: (value) => persistNumber('manualOffsetSeconds', value),
   });
   syncSection.body.append(modeSelect.root, autoSlider.root, manualSlider.root);
-  root.append(syncSection.root);
+  contentHost.append(syncSection.root);
 
   // 只有当前模式那根滑杆可用：另一根留在原地但不吃指针，避免「拖了没反应」。
   const syncOffsetRows = (config) => {
@@ -270,11 +280,11 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
 
   const smtcSection = createSection(t('group.smtc'), t('hint.allEmpty'));
   ['smtcTitle', 'smtcArtist', 'smtcAlbum'].forEach((target) => smtcSection.body.append(createTargetBlock(target)));
-  root.append(smtcSection.root);
+  contentHost.append(smtcSection.root);
 
   const pageTitleSection = createSection(t('group.pageTitle'));
   pageTitleSection.body.append(createTargetBlock('pageTitle'));
-  root.append(pageTitleSection.root);
+  contentHost.append(pageTitleSection.root);
 
   // ---------------------------------------------------------------- 手机端
   //
@@ -293,7 +303,7 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
   }));
   phoneSwitches.forEach((item) => phoneSection.body.append(item.root));
   PHONE_TARGETS.forEach((target) => phoneSection.body.append(createTargetBlock(target)));
-  root.append(phoneSection.root);
+  contentHost.append(phoneSection.root);
 
   // ---------------------------------------------------------------- Steam
   // 排在编排之后、预设之前：它既是「又一栏编排」（steamText），也带着自己的开关与登录区。
@@ -305,7 +315,7 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
     renderTarget: createTargetBlock,
   });
   cleanups.push(() => steamSection.dispose());
-  root.append(steamSection.root);
+  contentHost.append(steamSection.root);
 
   // ---------------------------------------------------------------- 快速预设
   const presetSection = createSection(t('group.presets'));
@@ -323,7 +333,7 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
     }));
   });
   presetSection.body.append(presetRow);
-  root.append(presetSection.root);
+  contentHost.append(presetSection.root);
 
   // ---------------------------------------------------------------- 导入 / 导出
   const ioSection = createDisclosure(t('group.io'));
@@ -413,34 +423,63 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
     importArea,
     createButtonRow(importButton, pickButton, resetButton, fileInput),
   );
-  root.append(ioSection.root);
+  contentHost.append(ioSection.root);
 
   // ---------------------------------------------------------------- 诊断
   const diagnostics = createDiagnosticsView({ controller, t, variant: 'panel' });
   cleanups.push(() => diagnostics.dispose());
   const diagnosticsSection = createSection(t('group.diagnostics'));
   diagnosticsSection.body.append(diagnostics.root);
-  root.append(diagnosticsSection.root);
+  contentHost.append(diagnosticsSection.root);
 
-  // ---------------------------------------------------------------- 分类栏
+  // ---------------------------------------------------------------- 分栏导航
   //
   // 整页内容很长：遥控、同意、开关、歌词同步、三套编排、Steam、预设、导入导出、诊断。
-  // 顶部给一条分类导航——点一下滚到那一组，滚动时高亮当前所在的那一组。
-  // 刻意不做「只显示选中那一组」：这是设置页，藏起来的开关会让人以为设置丢了。
-  if (variant === 'page' && remoteSection) {
-    const categoryNav = createCategoryNav({
-      scroller: root,
-      items: [
-        { id: 'remote', label: t('category.remote'), targets: [remoteSection.root] },
-        { id: 'options', label: t('category.options'), targets: [consentSection.root, switchesSection.root, syncSection.root] },
-        { id: 'layout', label: t('category.layout'), targets: [smtcSection.root, pageTitleSection.root, phoneSection.root] },
-        { id: 'steam', label: t('category.steam'), targets: [steamSection.root] },
-        { id: 'more', label: t('category.more'), targets: [presetSection.root, ioSection.root, diagnosticsSection.root] },
-      ],
-    });
-    cleanups.push(() => categoryNav.dispose());
-    // 紧跟在标题后面：它是这一页的目录，不该排在某个区块之后。
-    root.insertBefore(categoryNav.root, root.children[1] ?? null);
+  // 顶部给一条导航栏，点哪一栏下面就**只显示那一栏**——一屏看完一类设置，不用一路往下滚。
+  // 上次停留的栏记在模块级变量里，重开面板还停在原地。
+  if (paged) {
+    if (remoteSection) {
+      const groups = [
+        { id: 'remote', label: t('category.remote'), nodes: [remoteSection.root] },
+        { id: 'options', label: t('category.options'), nodes: [consentSection.root, switchesSection.root, syncSection.root] },
+        { id: 'layout', label: t('category.layout'), nodes: [smtcSection.root, pageTitleSection.root, phoneSection.root] },
+        { id: 'steam', label: t('category.steam'), nodes: [steamSection.root] },
+        { id: 'more', label: t('category.more'), nodes: [presetSection.root, ioSection.root, diagnosticsSection.root] },
+      ];
+
+      // 每栏一个 pane：append 会把节点从 contentHost 里搬过来（同一节点只会存在于一处）。
+      const panes = new Map();
+      groups.forEach((group) => {
+        const pane = el('div', { display: 'flex', flexDirection: 'column', gap: '12px' });
+        group.nodes.forEach((node) => pane.append(node));
+        panes.set(group.id, pane);
+        contentHost.append(pane);
+      });
+
+      const applyPane = (id) => {
+        panes.forEach((pane, key) => {
+          pane.style.display = key === id ? 'flex' : 'none';
+        });
+      };
+
+      const sectionNav = createSectionNav({
+        items: groups.map(({ id, label }) => ({ id, label })),
+        initialId: lastPageCategory,
+        onSelect: (id) => {
+          lastPageCategory = id;
+          applyPane(id);
+          // 换栏回到顶部：上一栏滚到一半的位置不该带进下一栏。
+          root.scrollTop = 0;
+        },
+      });
+      cleanups.push(() => sectionNav.dispose());
+
+      applyPane(sectionNav.activeId);
+      lastPageCategory = sectionNav.activeId;
+      root.append(sectionNav.root);
+    }
+    // 即使没有遥控区（降级形态），内容也要挂上去，否则整页是空的。
+    root.append(contentHost);
   }
 
   // ---------------------------------------------------------------- 重画
