@@ -29,6 +29,14 @@ const MIN_PUBLISH_INTERVAL_MS = 1200;
 /** 等用户填 Steam Guard 验证码的最长时间；超时就放弃这次登录，避免回调悬着。 */
 const GUARD_TIMEOUT_MS = 5 * 60 * 1000;
 
+/**
+ * 登录会话允许活动的时长。steam-session 默认只有 30 秒 —— 那是「扫二维码」的节奏，
+ * 「掏手机 → 打开 Steam App → 点确认」经常不够。这里放到比我们自己的守卫超时还长，
+ * 让 GUARD_TIMEOUT_MS 这个计时器先到，避免 steam-user 自己超时后又拿同一份密码
+ * 重排一轮登录。
+ */
+const AUTH_SESSION_TIMEOUT_MS = GUARD_TIMEOUT_MS + 30 * 1000;
+
 const STORAGE_KEYS = Object.freeze({
   token: 'steam.refreshToken',
   account: 'steam.accountName',
@@ -100,6 +108,11 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
   let guardTimer = null;
   let publishTimer = null;
   let lastPublishAt = 0;
+  /**
+   * 这次密码登录用的 LoginSession（steam-session 的实例，藏在 steam-user 里面）。
+   * 只为了「在手机 App 上确认」这条路：需要留着它继续轮询，也让用户还能补填验证码。
+   */
+  let authSession = null;
 
   const state = {
     available: true,
@@ -110,6 +123,10 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
     personaName: '',
     guardDomain: null,
     guardWrong: false,
+    /** 'code' = 只能填验证码；'confirm' = 可以在手机 App / 邮箱里确认，也可以填码。 */
+    guardMode: null,
+    /** 手机那边已经有动静（steam-session 的 remoteInteraction）。 */
+    guardRemote: false,
     playing: '',
     pending: '',
     lastError: null,
@@ -140,10 +157,39 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
     state.lastErrorName = null;
   };
 
+  /**
+   * 进入「等验证码 / 等手机确认」状态。两条路共用：steam-user 交给我们回调的老路，
+   * 以及我们自己拦下认证会话、让它继续轮询的确认路。
+   */
+  const enterGuard = ({ mode, domain = null, wrong = false }) => {
+    state.state = STEAM_STATES.guard;
+    state.guardMode = mode;
+    // 邮箱验证码那条路会带回来邮箱域名（gmail.com 之类），留着给面板显示；
+    // 确认式没有域名，给一个真值就够判断"是邮箱还是手机"。
+    state.guardDomain = domain || null;
+    state.guardWrong = Boolean(wrong);
+    state.guardRemote = false;
+    touch();
+    if (guardTimer !== null) clearTimeout(guardTimer);
+    // 用户一直不动的话，把这次登录放掉，别让回调 / 轮询永远悬着。
+    guardTimer = setTimeout(() => {
+      guardTimer = null;
+      if (state.state !== STEAM_STATES.guard) return;
+      state.state = STEAM_STATES.error;
+      state.lastError = 'steam-guard-timeout';
+      state.lastErrorCode = null;
+      state.lastErrorName = null;
+      touch();
+      detachClient();
+    }, GUARD_TIMEOUT_MS);
+  };
+
   const clearGuard = () => {
     guardCallback = null;
     state.guardDomain = null;
     state.guardWrong = false;
+    state.guardMode = null;
+    state.guardRemote = false;
     if (guardTimer !== null) {
       clearTimeout(guardTimer);
       guardTimer = null;
@@ -198,6 +244,13 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
   };
 
   const detachClient = () => {
+    // 会话跟着连接一起作废：不取消的话它会继续按自己的节奏轮询，把已经放弃的登录又接回来。
+    try {
+      authSession?.cancelLoginAttempt?.();
+    } catch (error) {
+      logWarn('could not cancel the Steam login session', error);
+    }
+    authSession = null;
     if (!client) return;
     try {
       client.removeAllListeners();
@@ -206,6 +259,53 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
       logWarn('could not close the Steam session', error);
     }
     client = null;
+  };
+
+  /**
+   * 抓住这次登录用的 LoginSession，并改造它的 `startWithCredentials`。
+   *
+   * 为什么值得碰私有字段：Steam 的「手机 App 上点登录」和「填验证码」是同一个认证会话的
+   * 两种确认方式，而 steam-user 只认后一种 —— 它拿到 `actionRequired` 就把会话 cancel 了，
+   * 于是明明能掏手机点一下，却只能等 TOTP 码。这里做的是：只要 Steam 给出了
+   * DeviceConfirmation / EmailConfirmation，就骗 steam-user「不需要额外动作」，让会话继续
+   * 轮询；用户在手机上确认后，会话自己拿到 refresh token，steam-user 顺着就把客户端登上了。
+   *
+   * 代价是依赖 steam-user 里这几个私有成员（_getLoginSession / startWithCredentials /
+   * LoginSession）。它们是 `steam/vendor.cjs` 里冻结的一份拷贝，不会自己变；真要升级
+   * steam-user，这里会随打包一起失去作用 —— 那时最差退化成「只能填验证码」，不影响登录。
+   */
+  const hookAuthSession = (session) => {
+    if (!session || session.__jesHooked || typeof session.startWithCredentials !== 'function') return;
+    session.__jesHooked = true;
+
+    const guardTypes = SteamUser.EAuthSessionGuardType || {};
+    const isConfirm = (type) => type === guardTypes.DeviceConfirmation || type === guardTypes.EmailConfirmation;
+
+    try {
+      session.loginTimeout = AUTH_SESSION_TIMEOUT_MS;
+    } catch (error) {
+      logWarn('could not extend the Steam login session timeout', error);
+    }
+
+    // 手机那边点了确认（或别的设备上操作了）时，面板上给一句「已确认，正在完成登录」。
+    session.on('remoteInteraction', () => {
+      if (disposed || state.state !== STEAM_STATES.guard) return;
+      state.guardRemote = true;
+      touch();
+    });
+
+    const start = session.startWithCredentials.bind(session);
+    session.startWithCredentials = async (details) => {
+      const result = await start(details);
+      const actions = Array.isArray(result?.validActions) ? result.validActions : [];
+      const confirm = actions.find((action) => isConfirm(action.type));
+      if (!confirm) return result; // 只有验证码可用：原样交回 steam-user 走老路
+
+      authSession = session;
+      enterGuard({ mode: 'confirm', domain: confirm.type === guardTypes.EmailConfirmation ? 'email' : null });
+      // steam-user 看到非 actionRequired 就会一直等 authenticated，轮询保持活动。
+      return { actionRequired: false };
+    };
   };
 
   const attachClient = () => {
@@ -217,6 +317,16 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
       // machine auth token 只是省掉"邮箱验证码"那一步，我们不需要。
       dataDirectory: null,
     });
+
+    // LoginSession 是 steam-user 懒创建的，挂一次就够：之后每次拿到都复用同一个实例。
+    const getLoginSession = client._getLoginSession;
+    if (typeof getLoginSession === 'function') {
+      client._getLoginSession = function patchedGetLoginSession(...args) {
+        const session = getLoginSession.apply(this, args);
+        hookAuthSession(session);
+        return session;
+      };
+    }
 
     client.on('loggedOn', () => {
       if (disposed) return;
@@ -264,24 +374,11 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
 
     client.on('steamGuard', (domain, callback, lastCodeWrong) => {
       if (disposed) return;
-      state.state = STEAM_STATES.guard;
-      state.guardDomain = domain || null;
-      state.guardWrong = Boolean(lastCodeWrong);
+      // 走到这里说明这次没有「手机确认」可选：steam-user 已经把那边的会话取消了，
+      // 只剩「再拿验证码重新 login」这条路，所以那个会话引用留着也没用了。
+      authSession = null;
       guardCallback = callback;
-      touch();
-      if (guardTimer !== null) clearTimeout(guardTimer);
-      // 用户一直不填的话，把这次登录放掉，别让回调永远悬着。
-      guardTimer = setTimeout(() => {
-        guardTimer = null;
-        if (guardCallback !== callback) return;
-        guardCallback = null;
-        state.state = STEAM_STATES.error;
-        state.lastError = 'steam-guard-timeout';
-        state.lastErrorCode = null;
-        state.lastErrorName = null;
-        touch();
-        detachClient();
-      }, GUARD_TIMEOUT_MS);
+      enterGuard({ mode: 'code', domain, wrong: lastCodeWrong });
       logInfo('Steam Guard code required', domain ? 'from email' : 'two-factor');
     });
 
@@ -306,8 +403,7 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
   const logOn = (details) => {
     attachClient();
     state.state = STEAM_STATES.connecting;
-    state.guardDomain = null;
-    state.guardWrong = false;
+    clearGuard();
     clearError();
     touch();
     try {
@@ -330,6 +426,8 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
         personaName: state.personaName,
         guardDomain: state.guardDomain,
         guardWrong: state.guardWrong,
+        guardMode: state.guardMode,
+        guardRemote: state.guardRemote,
         playing: state.playing,
         pending: state.pending,
         online: state.state === STEAM_STATES.online,
@@ -398,9 +496,32 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
     },
 
     /** 用户把 Steam Guard 验证码填好之后调用。 */
-    submitGuard(code) {
+    async submitGuard(code) {
       const text = String(code ?? '').trim();
       if (!text) return { ok: false, error: { message: 'steam-guard-empty' } };
+
+      // 确认式的会话还活着：验证码交给它自己提交，轮询继续，登录也就不用重来一遍。
+      if (authSession && state.state === STEAM_STATES.guard && typeof authSession.submitSteamGuardCode === 'function') {
+        const domain = state.guardDomain;
+        clearGuard();
+        try {
+          await authSession.submitSteamGuardCode(text);
+        } catch (error) {
+          // 码不对只是这一步失败，别把整条会话打成 error —— Steam 还允许再试一次。
+          const described = describeError(error);
+          enterGuard({ mode: 'confirm', domain, wrong: true });
+          state.lastError = described.message || 'steam-guard-rejected';
+          state.lastErrorCode = described.code;
+          state.lastErrorName = described.name;
+          touch();
+          return { ok: false, error: described };
+        }
+        state.state = STEAM_STATES.connecting;
+        clearError();
+        touch();
+        return { ok: true };
+      }
+
       const callback = guardCallback;
       if (!callback) return { ok: false, error: { message: 'steam-guard-not-pending' } };
       clearGuard();

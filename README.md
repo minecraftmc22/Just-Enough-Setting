@@ -13,7 +13,7 @@ Folia 播放器的模组（mod id `just-enough-setting`）。把系统媒体（W
 
 ## 仓库结构
 
-**`main` 分支就是最新版本（1.8.2）的模组目录**：根目录下的 `mod.json`、`lib/`、`remote/`、`ui/`、`steam/`
+**`main` 分支就是最新版本（1.8.3）的模组目录**：根目录下的 `mod.json`、`lib/`、`remote/`、`ui/`、`steam/`
 就是可安装的模组本体，整个目录（不含 `assets/` 与 `.steam-bundle/`）放进 Folia 的模组目录即可。
 
 **每个历史版本对应一个同名分支**（`v1.1.0` … `v1.8.0`），分支内容是该版本的完整快照、按当时原样保存，
@@ -44,7 +44,8 @@ Folia 播放器的模组（mod id `just-enough-setting`）。把系统媒体（W
 | [`v1.7.3`](../../tree/v1.7.3) | 2026-12-08 | 设备「在线」判定加 150 秒宽限 + 三态（在线 / 暂歇 / 离线），修手机锁屏被冻结后面板谎报离线；WS 心跳记录 pong / 收帧时间并清理半死连接 |
 | [`v1.8.0`](../../tree/v1.8.0) | 2026-12-08 | 整页改成**导航栏 + 单栏显示**：点哪一栏只显示那一栏的设置，不再一路往下滚 |
 | [`v1.8.1`](../../tree/v1.8.1) | 2026-12-08 | 设备表显示系统 / App 版本、可断开连接与备注；导入导出带版本元信息、成功提示改动项 |
-| `main`（= 1.8.2） | 2026-12-08 | 二维码改成**手机浏览器也能打开的落地页**（先拉起 App，没装则给下载 + 配对码），面板加「手机配套 APP 下载」；手机播放列表按 **500 首一批**继续加载 |
+| [`v1.8.2`](../../tree/v1.8.2) | 2026-12-08 | 二维码改成**手机浏览器也能打开的落地页**（先拉起 App，没装则给下载 + 配对码），面板加「手机配套 APP 下载」；手机播放列表按 **500 首一批**继续加载 |
+| `main`（= 1.8.3） | 2026-12-09 | Steam 登录后收起源码框，改成「当前账号 + 退出登录 / 切换账号」；需要 Steam Guard 时可在手机 Steam App 里点「登录」确认，不用抄验证码 |
 
 **关于 1.6.5 移除的「穿透 / 置顶」**：1.6.3 曾调用 Folia preload 暴露的 `window.electron.*`
 （`setMainWindowClickThroughEnabled` / `setMainWindowAlwaysOnTop` 及其 getter）。那是 Folia 自己界面用的
@@ -67,6 +68,12 @@ node .steam-bundle/build.mjs . # 传参：模组目录（当前分支根）
 ```
 
 `THIRD-PARTY-NOTICES.md` 的「产物中的版本」一列与 `.steam-bundle` 的 lock 一一对应（43 个包）。
+
+**关于登录时的「手机确认」**：`steam/connector.mjs` 会临时接管 steam-user 内部的 `LoginSession`
+（`_getLoginSession()` 与它的 `startWithCredentials`）：只要 Steam 给出了 `DeviceConfirmation` /
+`EmailConfirmation`，就不让 steam-user 立刻 cancel，而是留着会话继续轮询 —— 用户在手机 Steam App 里
+点一下「登录」就能完成这一步，不用抄验证码；想填码也仍然能填。这几个都是私有成员，升级 `steam-user`
+重新打包后要复核一遍；万一失效，最差也只是退化回「只能填验证码」，登录本身不受影响。
 
 ## 许可证
 

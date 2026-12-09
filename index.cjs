@@ -40,6 +40,8 @@ const createUnavailableStatus = (reason) => ({
   personaName: '',
   guardDomain: null,
   guardWrong: false,
+  guardMode: null,
+  guardRemote: false,
   playing: '',
   pending: '',
   online: false,
@@ -108,9 +110,9 @@ module.exports = function activate(api) {
     return { ...result, status: connector.status() };
   });
 
-  api.rpc.handle('steam.guard', (code) => {
+  api.rpc.handle('steam.guard', async (code) => {
     if (!connector) return unavailable();
-    const result = connector.submitGuard(code);
+    const result = await connector.submitGuard(code);
     return { ...result, status: connector.status() };
   });
 

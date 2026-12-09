@@ -61,7 +61,7 @@ const MESSAGE_TEXT = Object.freeze({
 export const steamStateText = (steam, t) => {
   if (!steam) return t('steam.state.unknown');
   if (steam.available === false) return t('steam.state.unavailable');
-  if (steam.needsGuard) return t('steam.state.guard');
+  if (steam.needsGuard) return steam.guardMode === 'confirm' ? t('steam.state.guardConfirm') : t('steam.state.guard');
   switch (steam.state) {
     case 'online': return t('steam.state.online');
     case 'connecting': return t('steam.state.connecting');
@@ -95,6 +95,11 @@ export const steamDetailText = (steam, t, enabled) => {
   if (steam.available === false) return steam.reason || t('steam.err.dependency');
   if (steam.state === 'error') return steamFailureText(steam, t);
   if (steam.needsGuard) {
+    if (steam.guardMode === 'confirm') {
+      // 手机 App 上确认与填验证码是并行的：先劝一句「不用填」，等不到再让用户动手。
+      const line = steam.guardRemote ? t('steam.detail.guardRemote') : t('steam.detail.guardConfirm');
+      return steam.guardWrong ? `${t('steam.detail.guardWrong')} ${line}` : line;
+    }
     const which = steam.guardDomain ? t('steam.detail.guardEmail') : t('steam.detail.guardMobile');
     return steam.guardWrong ? `${t('steam.detail.guardWrong')} ${which}` : which;
   }
@@ -222,32 +227,55 @@ export const createSteamSection = ({ controller, t, toast, commit, renderTarget 
     onClick: () => submitGuard(),
   });
 
-  const logoutButton = createButton({
-    label: t('steam.logout'),
-    onClick: async () => {
-      await controller.steamLogout();
-      toast(t('message.steamLoggedOut'));
-      update();
-    },
+  const logoutButton = createButton({ label: t('steam.logout'), onClick: () => logout() });
+
+  // 连接中（还在验令牌）时用得到：这时候登录框是露着的，但账号密码其实不用再填。
+  const cancelButton = createButton({ label: t('steam.logout'), onClick: () => logout() });
+
+  const switchButton = createConfirmButton({
+    label: t('steam.switchAccount'),
+    confirmLabel: t('steam.switchAccountConfirm'),
+    // 换账号 = 忘掉这台机器上存的令牌，否则下次启用又会用旧账号自动登录。
+    onConfirm: () => switchAccount(),
   });
 
   const forgetButton = createConfirmButton({
     label: t('steam.forget'),
     confirmLabel: t('steam.forgetConfirm'),
-    onConfirm: async () => {
-      password = '';
-      passwordInput.setValue('');
-      guard.setValue('');
-      await controller.steamForget();
-      // 参数里的账号名也一起清掉：留着它会让「忘记凭据」看起来没生效。
-      persistAccount.cancel();
-      write(() => controller.setOption('steamAccountName', ''));
-      toast(t('message.steamForgotten'));
-      update();
-    },
+    onConfirm: () => switchAccount({ forgot: true }),
   });
 
-  const actions = createButtonRow(loginButton, guardButton, logoutButton, forgetButton);
+  const actions = createButtonRow(loginButton, guardButton, cancelButton, forgetButton);
+
+  // 已经登录时顶在凭据区位置的「是谁 + 两个按钮」。输入框全部收起来：
+  // 登录都成功了还摆着密码框，只会让人以为要重新填一遍。
+  const identityName = el('div', { fontSize: '13px', fontWeight: '600', wordBreak: 'break-word' });
+  const identityMeta = el('div', {
+    fontSize: '10px',
+    opacity: TOKENS.muted,
+    fontFamily: MONO,
+    lineHeight: '1.45',
+    wordBreak: 'break-word',
+  });
+  const identity = el('div', {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '1px',
+    padding: '7px 9px',
+    borderRadius: '8px',
+    border: TOKENS.border,
+    background: TOKENS.softer,
+  }, identityName, identityMeta);
+  const signedInActions = createButtonRow(logoutButton, switchButton);
+  const signedIn = el('div', { display: 'flex', flexDirection: 'column', gap: '8px' }, identity, signedInActions);
+
+  // 验证码框下面那行提示：确认式登录时告诉用户「手机上点一下就行」。
+  const guardHint = el('div', {
+    fontSize: '10px',
+    opacity: TOKENS.muted,
+    lineHeight: '1.45',
+    whiteSpace: 'pre-wrap',
+  });
 
   // 「正在玩」那一行的编排。它和别处共用同一套片段类型、同一个拖拽编辑器，
   // 只是 Steam 只有一行——所以这里只嵌一个目标栏。
@@ -257,9 +285,10 @@ export const createSteamSection = ({ controller, t, toast, commit, renderTarget 
 
   // 凭据区整体随开关显隐：关着的时候摆一堆输入框只会让人以为「必须填」。
   const credentials = el('div', { display: 'flex', flexDirection: 'column', gap: '8px' },
-    status.root, account.root, passwordInput.root, guard.root, actions);
+    account.root, passwordInput.root, guard.root, guardHint, actions);
 
-  section.body.append(toggle.root, credentials, targetBlock);
+  // 状态牌两态共用，所以放在两者之外。
+  section.body.append(toggle.root, status.root, credentials, signedIn, targetBlock);
 
   // ---------------------------------------------------------------- 动作
 
@@ -309,8 +338,13 @@ export const createSteamSection = ({ controller, t, toast, commit, renderTarget 
 
     const result = await controller.steamLogin(details);
     const after = controller.getSteamSnapshot();
-    if (after.status?.needsGuard) toast(t('steam.detail.guardEmail'), 'info');
-    else if (result?.ok === false) toast(steamFailureText(after.status, t), 'error');
+    if (after.status?.needsGuard) {
+      const status = after.status;
+      const hint = status.guardMode === 'confirm'
+        ? t('steam.detail.guardConfirm')
+        : (status.guardDomain ? t('steam.detail.guardEmail') : t('steam.detail.guardMobile'));
+      toast(hint, 'info');
+    } else if (result?.ok === false) toast(steamFailureText(after.status, t), 'error');
     else toast(t('message.steamLoggedIn'), 'success');
     update();
   };
@@ -328,6 +362,33 @@ export const createSteamSection = ({ controller, t, toast, commit, renderTarget 
     update();
   };
 
+  /** 退出登录：只断开这次连接，刷新令牌留着，下次启用模组还会自动登录回来。 */
+  const logout = async () => {
+    await controller.steamLogout();
+    toast(t('message.steamLoggedOut'));
+    update();
+  };
+
+  /**
+   * 换账号 / 忘记凭据：断开、删掉令牌、清掉参数里的账号名，然后把空表单摆回来。
+   * 两步都做是因为令牌才是「下次自动登录」的开关——只清账号名的话，一重启又登回旧账号。
+   */
+  const switchAccount = async ({ forgot = false } = {}) => {
+    password = '';
+    passwordInput.setValue('');
+    guard.setValue('');
+    persistAccount.cancel();
+    await controller.steamForget();
+    write(() => controller.setOption('steamAccountName', ''));
+    toast(forgot ? t('message.steamForgotten') : t('message.steamSwitchAccount'));
+    update();
+    if (!forgot) {
+      try {
+        account.input.focus();
+      } catch { /* 垫片 / 受限环境里 focus 不可用，忽略 */ }
+    }
+  };
+
   const snapshotGuardDomain = () => Boolean(controller.getSteamSnapshot().status?.guardDomain);
 
   // ---------------------------------------------------------------- 重画
@@ -337,9 +398,15 @@ export const createSteamSection = ({ controller, t, toast, commit, renderTarget 
     const enabled = config.options.steamEnabled;
     const snapshot = controller.getSteamSnapshot();
     const steam = snapshot.status;
+    const online = Boolean(steam?.online);
+    const needsGuard = Boolean(steam?.needsGuard);
+    const connecting = steam?.state === 'connecting';
+    const confirmGuard = needsGuard && steam?.guardMode === 'confirm';
 
     toggle.setChecked(enabled);
-    credentials.style.display = enabled ? '' : 'none';
+    // 登录了就把整块输入框换成「是谁 + 退出 / 切换账号」；没登录反过来。
+    credentials.style.display = enabled && !online ? '' : 'none';
+    signedIn.style.display = enabled && online ? '' : 'none';
     // 正在这个框里打字时不要用参数里的（可能还是节流前的旧值）覆盖它。
     if (document.activeElement !== account.input) account.setValue(config.options.steamAccountName);
 
@@ -347,16 +414,33 @@ export const createSteamSection = ({ controller, t, toast, commit, renderTarget 
     setText(status.title, enabled ? steamStateText(steam, t) : t('steam.state.idle'));
     setText(status.detail, steamDetailText(steam, t, enabled));
 
-    const online = Boolean(steam?.online);
-    const needsGuard = Boolean(steam?.needsGuard);
+    if (online) {
+      setText(identityName, steam.personaName || steam.accountName || steam.steamId || '—');
+      const meta = [steam.accountName, steam.steamId].filter(Boolean).join(' · ');
+      setText(identityMeta, meta || t('steam.identityHint'));
+    }
+
     loginButton.style.display = needsGuard ? 'none' : '';
     guardButton.style.display = needsGuard ? '' : 'none';
-    loginButton.disabled = online;
-    loginButton.style.opacity = online ? '0.45' : '1';
-    logoutButton.style.display = online || steam?.state === 'connecting' ? '' : 'none';
+    // 密码已经在登录那一刻清掉了，等验证码时再摆一个空框只会让人以为要重填。
+    passwordInput.root.style.display = needsGuard ? 'none' : '';
+    // 账号名这时只是「这次登的是谁」，改成只读，免得改了却影响不到正在进行的登录。
+    account.input.readOnly = needsGuard;
+    account.input.style.opacity = needsGuard ? '0.7' : '1';
+    loginButton.disabled = online || connecting;
+    loginButton.style.opacity = online || connecting ? '0.45' : '1';
+    // 验证码 / 等手机确认时也给一个退出的口子：不然只能干等到超时。
+    cancelButton.style.display = connecting || needsGuard ? '' : 'none';
 
-    // 验证码框在「需要验证码」时自动获得焦点，省得用户满面板找它。
-    if (needsGuard && document.activeElement !== guard.input) {
+    // 确认式守卫：告诉用户「去手机上点一下就行」，还能补填验证码。
+    guardHint.style.display = confirmGuard ? '' : 'none';
+    if (confirmGuard) {
+      setText(guardHint, steam?.guardRemote ? t('steam.guardConfirmRemote') : t('steam.guardConfirmHint'));
+    }
+
+    // 验证码框在「必须填验证码」时自动获得焦点，省得用户满面板找它；
+    // 等手机确认的那种别抢焦点——这时候用户要动的是手机。
+    if (needsGuard && !confirmGuard && document.activeElement !== guard.input) {
       try {
         guard.input.focus();
       } catch { /* 垫片 / 受限环境里 focus 不可用，忽略 */ }

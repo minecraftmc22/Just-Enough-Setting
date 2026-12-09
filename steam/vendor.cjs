@@ -263048,6 +263048,7 @@ var import_steam_user = __toESM(require_steam_user(), 1);
 var MAX_PLAYING_LENGTH = 128;
 var MIN_PUBLISH_INTERVAL_MS = 1200;
 var GUARD_TIMEOUT_MS = 5 * 60 * 1e3;
+var AUTH_SESSION_TIMEOUT_MS = GUARD_TIMEOUT_MS + 30 * 1e3;
 var STORAGE_KEYS = Object.freeze({
   token: "steam.refreshToken",
   account: "steam.accountName"
@@ -263099,6 +263100,7 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
   let guardTimer = null;
   let publishTimer = null;
   let lastPublishAt = 0;
+  let authSession = null;
   const state = {
     available: true,
     reason: "",
@@ -263108,6 +263110,8 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
     personaName: "",
     guardDomain: null,
     guardWrong: false,
+    guardMode: null,
+    guardRemote: false,
     playing: "",
     pending: "",
     lastError: null,
@@ -263134,10 +263138,31 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
     state.lastErrorCode = null;
     state.lastErrorName = null;
   };
+  const enterGuard = ({ mode, domain = null, wrong = false }) => {
+    state.state = STEAM_STATES.guard;
+    state.guardMode = mode;
+    state.guardDomain = domain || null;
+    state.guardWrong = Boolean(wrong);
+    state.guardRemote = false;
+    touch();
+    if (guardTimer !== null) clearTimeout(guardTimer);
+    guardTimer = setTimeout(() => {
+      guardTimer = null;
+      if (state.state !== STEAM_STATES.guard) return;
+      state.state = STEAM_STATES.error;
+      state.lastError = "steam-guard-timeout";
+      state.lastErrorCode = null;
+      state.lastErrorName = null;
+      touch();
+      detachClient();
+    }, GUARD_TIMEOUT_MS);
+  };
   const clearGuard = () => {
     guardCallback = null;
     state.guardDomain = null;
     state.guardWrong = false;
+    state.guardMode = null;
+    state.guardRemote = false;
     if (guardTimer !== null) {
       clearTimeout(guardTimer);
       guardTimer = null;
@@ -263179,6 +263204,12 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
     return { ok: true, applied: false };
   };
   const detachClient = () => {
+    try {
+      authSession?.cancelLoginAttempt?.();
+    } catch (error) {
+      logWarn("could not cancel the Steam login session", error);
+    }
+    authSession = null;
     if (!client) return;
     try {
       client.removeAllListeners();
@@ -263187,6 +263218,32 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
       logWarn("could not close the Steam session", error);
     }
     client = null;
+  };
+  const hookAuthSession = (session) => {
+    if (!session || session.__jesHooked || typeof session.startWithCredentials !== "function") return;
+    session.__jesHooked = true;
+    const guardTypes = import_steam_user.default.EAuthSessionGuardType || {};
+    const isConfirm = (type) => type === guardTypes.DeviceConfirmation || type === guardTypes.EmailConfirmation;
+    try {
+      session.loginTimeout = AUTH_SESSION_TIMEOUT_MS;
+    } catch (error) {
+      logWarn("could not extend the Steam login session timeout", error);
+    }
+    session.on("remoteInteraction", () => {
+      if (disposed || state.state !== STEAM_STATES.guard) return;
+      state.guardRemote = true;
+      touch();
+    });
+    const start = session.startWithCredentials.bind(session);
+    session.startWithCredentials = async (details) => {
+      const result = await start(details);
+      const actions = Array.isArray(result?.validActions) ? result.validActions : [];
+      const confirm = actions.find((action) => isConfirm(action.type));
+      if (!confirm) return result;
+      authSession = session;
+      enterGuard({ mode: "confirm", domain: confirm.type === guardTypes.EmailConfirmation ? "email" : null });
+      return { actionRequired: false };
+    };
   };
   const attachClient = () => {
     client = new import_steam_user.default({
@@ -263197,6 +263254,14 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
       // machine auth token 只是省掉"邮箱验证码"那一步，我们不需要。
       dataDirectory: null
     });
+    const getLoginSession = client._getLoginSession;
+    if (typeof getLoginSession === "function") {
+      client._getLoginSession = function patchedGetLoginSession(...args) {
+        const session = getLoginSession.apply(this, args);
+        hookAuthSession(session);
+        return session;
+      };
+    }
     client.on("loggedOn", () => {
       if (disposed) return;
       clearGuard();
@@ -263236,23 +263301,9 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
     });
     client.on("steamGuard", (domain, callback, lastCodeWrong) => {
       if (disposed) return;
-      state.state = STEAM_STATES.guard;
-      state.guardDomain = domain || null;
-      state.guardWrong = Boolean(lastCodeWrong);
+      authSession = null;
       guardCallback = callback;
-      touch();
-      if (guardTimer !== null) clearTimeout(guardTimer);
-      guardTimer = setTimeout(() => {
-        guardTimer = null;
-        if (guardCallback !== callback) return;
-        guardCallback = null;
-        state.state = STEAM_STATES.error;
-        state.lastError = "steam-guard-timeout";
-        state.lastErrorCode = null;
-        state.lastErrorName = null;
-        touch();
-        detachClient();
-      }, GUARD_TIMEOUT_MS);
+      enterGuard({ mode: "code", domain, wrong: lastCodeWrong });
       logInfo("Steam Guard code required", domain ? "from email" : "two-factor");
     });
     client.on("disconnected", (eresult, msg) => {
@@ -263273,8 +263324,7 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
   const logOn = (details) => {
     attachClient();
     state.state = STEAM_STATES.connecting;
-    state.guardDomain = null;
-    state.guardWrong = false;
+    clearGuard();
     clearError();
     touch();
     try {
@@ -263296,6 +263346,8 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
         personaName: state.personaName,
         guardDomain: state.guardDomain,
         guardWrong: state.guardWrong,
+        guardMode: state.guardMode,
+        guardRemote: state.guardRemote,
         playing: state.playing,
         pending: state.pending,
         online: state.state === STEAM_STATES.online,
@@ -263357,9 +263409,28 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
       return { ok: true, ...logOn(details) };
     },
     /** 用户把 Steam Guard 验证码填好之后调用。 */
-    submitGuard(code) {
+    async submitGuard(code) {
       const text = String(code ?? "").trim();
       if (!text) return { ok: false, error: { message: "steam-guard-empty" } };
+      if (authSession && state.state === STEAM_STATES.guard && typeof authSession.submitSteamGuardCode === "function") {
+        const domain = state.guardDomain;
+        clearGuard();
+        try {
+          await authSession.submitSteamGuardCode(text);
+        } catch (error) {
+          const described = describeError(error);
+          enterGuard({ mode: "confirm", domain, wrong: true });
+          state.lastError = described.message || "steam-guard-rejected";
+          state.lastErrorCode = described.code;
+          state.lastErrorName = described.name;
+          touch();
+          return { ok: false, error: described };
+        }
+        state.state = STEAM_STATES.connecting;
+        clearError();
+        touch();
+        return { ok: true };
+      }
       const callback = guardCallback;
       if (!callback) return { ok: false, error: { message: "steam-guard-not-pending" } };
       clearGuard();
