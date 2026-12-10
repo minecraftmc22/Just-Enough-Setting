@@ -21,6 +21,7 @@ const createRemoteUnavailable = (reason) => ({
   running: false,
   host: '',
   port: 0,
+  portFallback: null,
   online: 0,
   code: '',
   expiresAt: 0,

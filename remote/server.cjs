@@ -151,6 +151,13 @@ function createRemoteServer({
   /** 渲染侧推上来的当前 SMTC 配置（编排 + 选项），手机进设置页要立刻看到真值。 */
   let configSnapshot = null;
   let startError = '';
+  /**
+   * 绑定固定端口失败后改用系统分配端口时，记一笔「本来想用哪个、实际用了哪个」。
+   * Windows 会把一批端口留给 Hyper-V / WSL，或者被别的进程独占，这时 listen 会抛
+   * EACCES / EADDRINUSE，固定端口一踩上就整个遥控服务起不来（用户看到的就是
+   * `listen EACCES: permission denied 0.0.0.0:1919`）。面板要靠这个字段解释清楚。
+   */
+  let portFallback = null;
   /** 最近一次播放队列（手机「播放列表」页）。单独存，新连接进来直接给一份。 */
   let queueSnapshot = null;
   /** 队列左侧封面缩略图（按队列版本合并的分片表）。单独存，新连接进来直接给一份。 */
@@ -247,6 +254,9 @@ function createRemoteServer({
       // 全部候选地址：手机连不上时界面可以让用户换一个手输（虚拟网卡常抢在真网卡前面）。
       addresses: lanAddresses().map(({ name, address }) => ({ name, address })),
       port: server && server.listening ? server.address().port : pairing.port,
+      // 固定端口被系统拒绝、本次改用系统分配端口时，面板据此解释「为什么端口不是我填的那个」。
+      // null = 没发生回退。requested 是用户配置值（不改配置，下次启动还会再试一次）。
+      portFallback: portFallback ? { ...portFallback } : null,
       online: online.size,
       // 局域网发现有没有真的在听：绑定失败（防火墙 / 端口被占）时面板能说清楚，
       // 而不是让用户对着「手机搜不到」猜。
@@ -596,16 +606,25 @@ function createRemoteServer({
     sendJson(res, 404, { ok: false, error: 'not-found' });
   };
 
-  const start = () => {
-    if (server && server.listening) return status();
-    startError = '';
-    server = http.createServer((req, res) => {
+  /** 这些错误码都表示「这个端口现在不许/没法监听」，可以退一步让系统另选一个。 */
+  const BIND_FALLBACK_CODES = new Set(['EACCES', 'EADDRINUSE', 'EADDRNOTAVAIL', 'EPERM']);
+
+  /**
+   * 建一对 HTTP + WebSocket 服务并尝试监听 port。
+   *
+   * 绑定失败后**不能**复用同一个 server 二次 listen：`listen(port, host, cb)` 的 cb 会以
+   * 'listening' 的 once 监听器留在实例上，第一次失败并不会把它摘掉，第二次成功时就会
+   * 触发两遍（实测过，discovery 会被起两次、Promise 也会被 resolve 两次）。所以每次尝试
+   * 都重建一对，失败的一对直接丢弃。
+   */
+  const listenOn = (port) => new Promise((resolve, reject) => {
+    const next = http.createServer((req, res) => {
       handleRequest(req, res).catch((error) => {
         log?.warn?.('remote request handler threw', error);
         if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'internal' });
       });
     });
-    wsServer = ws.attach(server, {
+    const nextWs = ws.attach(next, {
       log,
       onConnection: (client, req) => {
         const url = new URL(req.url || '/', 'http://localhost');
@@ -651,38 +670,75 @@ function createRemoteServer({
         );
       },
     });
-    wsServer.startHeartbeat(10000);
+    nextWs.startHeartbeat(10000);
+    server = next;
+    wsServer = nextWs;
 
-    return new Promise((resolve, reject) => {
-      const onError = (error) => {
+    const discard = () => {
+      try { nextWs.stopHeartbeat(); } catch { /* noop */ }
+      try { nextWs.closeAll(); } catch { /* noop */ }
+      try { next.close(); } catch { /* noop */ }
+      if (server === next) { server = null; wsServer = null; }
+    };
+    const onError = (error) => {
+      next.removeListener('listening', onListening);
+      discard();
+      reject(error);
+    };
+    const onListening = () => {
+      next.removeListener('error', onError);
+      next.on('error', (error) => {
         startError = error?.message || String(error);
-        try { server?.close(); } catch { /* noop */ }
-        server = null;
-        wsServer = null;
-        reject(error);
-      };
-      server.once('error', onError);
-      server.listen(pairing.port, '0.0.0.0', () => {
-        server.removeListener('error', onError);
-        server.on('error', (error) => {
-          startError = error?.message || String(error);
-          log?.warn?.('remote server error', error);
-        });
-        // HTTP 先起来，发现随后：发现是可选增强，绑定失败（端口被占、沙箱限制）只记日志，
-        // 手机照样能手输地址配对。
-        try {
-          discovery = createDiscovery({ log, getInfo: announceInfo });
-          discovery.start();
-        } catch (error) {
-          log?.warn?.('remote discovery could not start', error);
-          discovery = null;
-        }
-        resolve(status());
+        log?.warn?.('remote server error', error);
       });
+      // HTTP 先起来，发现随后：发现是可选增强，绑定失败（端口被占、沙箱限制）只记日志，
+      // 手机照样能手输地址配对。
+      try {
+        discovery = createDiscovery({ log, getInfo: announceInfo });
+        discovery.start();
+      } catch (error) {
+        log?.warn?.('remote discovery could not start', error);
+        discovery = null;
+      }
+      resolve(status());
+    };
+    next.once('error', onError);
+    next.once('listening', onListening);
+    next.listen(port, '0.0.0.0');
+  });
+
+  const start = () => {
+    if (server && server.listening) return status();
+    startError = '';
+    portFallback = null;
+
+    return listenOn(pairing.port).catch((error) => {
+      const code = error?.code;
+      // 只有「用户填了固定端口、且是这个端口被系统拒绝」才回退；其它错误照常报给面板。
+      if (pairing.port === 0 || !BIND_FALLBACK_CODES.has(code)) {
+        startError = error?.message || String(error);
+        throw error;
+      }
+      log?.warn?.(`remote: port ${pairing.port} cannot be bound (${code}); falling back to an OS-assigned port`, error);
+      return listenOn(0).then(
+        () => {
+          const actual = server?.address?.()?.port || 0;
+          portFallback = { requested: pairing.port, actual, reason: code };
+          log?.warn?.(`remote: listening on ${actual} instead of ${pairing.port}`);
+          // listenOn 里 resolve 的 status() 是在赋值之前算的，那时还没有 portFallback；
+          // 重新取一份，保证 start() 的返回值和紧接着的 status() 完全一致。
+          return status();
+        },
+        (fallbackError) => {
+          startError = fallbackError?.message || String(fallbackError);
+          throw fallbackError;
+        },
+      );
     });
   };
 
   const stop = () => {
+    portFallback = null;
     if (discovery) {
       discovery.stop();
       discovery = null;

@@ -260,7 +260,11 @@ export const createRemoteSection = ({ folium, t, toast }) => {
       renderStatus();
     }
     if (result && result.ok) {
-      toast(t('remote.portApplied', { port: result.port || 0 }), 'success');
+      // 服务起来了但没能用上填的端口：如实说改成哪个了，别让用户以为 1919 生效了。
+      const fb = result.status?.portFallback;
+      toast(fb
+        ? t('remote.portFallbackShort', { requested: fb.requested, actual: fb.actual })
+        : t('remote.portApplied', { port: result.port || 0 }), fb ? 'info' : 'success');
       await refresh();
       return;
     }
@@ -269,6 +273,19 @@ export const createRemoteSection = ({ folium, t, toast }) => {
 
   const portRow = el('div', { display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'flex-end' },
     portInput.root, setPortButton);
+
+  // 固定端口被系统保留/占用时，服务会自动改用系统分配的端口。这里如实说明，
+  // 不然用户会对着「填了 1919、二维码里却是 5xxxx」发懵。
+  const portNotice = el('div', {
+    fontSize: '11px',
+    lineHeight: '1.5',
+    padding: '6px 8px',
+    borderRadius: '8px',
+    border: TOKENS.border,
+    background: TOKENS.soft,
+    color: '#e2a336',
+    display: 'none',
+  }, '');
 
   // ---- 设备列表 ----
   // 行由 devices.mjs 按 tokenHash 复用：这里每 1.5 秒刷一次状态，重建的话「移除 → 确认移除」
@@ -324,6 +341,19 @@ export const createRemoteSection = ({ folium, t, toast }) => {
       : t('remote.discoveryOn')));
     discoveryText.style.display = running ? 'block' : 'none';
 
+    // 端口回退：地址 / 二维码用的是实际端口，输入框仍显示用户配置的那个值。
+    const fallback = status?.portFallback || null;
+    if (fallback && Number.isInteger(fallback.requested)) {
+      setText(portNotice, t('remote.portFallback', {
+        requested: fallback.requested,
+        actual: fallback.actual,
+        reason: fallback.reason || 'EACCES',
+      }));
+      portNotice.style.display = 'block';
+    } else {
+      portNotice.style.display = 'none';
+    }
+
     enableSwitch.setChecked(Boolean(status?.enabled));
     addressText.textContent = pairUri(status) || '—';
 
@@ -360,7 +390,8 @@ export const createRemoteSection = ({ folium, t, toast }) => {
       }
     }
     if (Number.isInteger(status?.port) && !portDirty && !portFocused()) {
-      portInput.setValue(String(status.port));
+      // 发生回退时继续显示用户配置的值，别把临时端口写成「当前端口」（那是本次会话专用的）。
+      portInput.setValue(String(fallback?.requested ?? status.port));
     }
     const list = Array.isArray(status?.devices) ? status.devices : [];
     renderDeviceList(list);
@@ -407,6 +438,7 @@ export const createRemoteSection = ({ folium, t, toast }) => {
     pairRow,
     downloadBlock,
     portRow,
+    portNotice,
     devicesTitle,
     deviceBlock,
   );
