@@ -545,9 +545,11 @@ function createTogetherClient({
         }
         const isHost = Boolean(state.user && snap.room.hostId && snap.room.hostId === state.user.id);
         const room = sanitizeRoom(snap.room);
+        const members = Array.isArray(snap.members) ? snap.members : [];
+        const selfMember = state.user ? members.find((member) => isObject(member) && member.id === state.user.id) : null;
         const view = {
             room,
-            members: Array.isArray(snap.members) ? snap.members : [],
+            members,
             // 缓存本身已被服务器上限约束（队列 QUEUE_MAX=200），这里不再额外裁剪。
             queue: Array.isArray(snap.queue) ? snap.queue : [],
             favorites: Array.isArray(snap.favorites) ? snap.favorites : [],
@@ -558,8 +560,8 @@ function createTogetherClient({
             serverTime: Number(snap.serverTime) || 0,
             role: isHost ? 'host' : 'guest',
             isHost,
-            canControl: isHost || Boolean(room.allowMemberPlayback),
-            canEditQueue: isHost || Boolean(room.allowMemberQueue),
+            canControl: isHost || Boolean(room.allowMemberPlayback) || selfMember?.playbackPermission === true,
+            canEditQueue: isHost || Boolean(room.allowMemberQueue) || selfMember?.queuePermission === true,
         };
         if (!full) {
             // 事件/遥控视图走数量上限；被裁掉的数组显式打标（Partial/Count），renderer 才不会当成完整镜像。
@@ -2177,6 +2179,26 @@ function createTogetherClient({
         return result.ok ? { ok: true } : result;
     };
 
+    const roomsPermissions = async (payload) => {
+        await ready;
+        const p = isObject(payload) ? payload : {};
+        const userId = typeof p.userId === 'string' ? p.userId : '';
+        if (!userId) return { ok: false, error: 'invalid-arguments' };
+        const body = { userId };
+        if (typeof p.playback === 'boolean') body.playback = p.playback;
+        if (typeof p.queue === 'boolean') body.queue = p.queue;
+        if (body.playback === undefined && body.queue === undefined) {
+            return { ok: false, error: 'invalid-arguments', message: 'No permissions to update' };
+        }
+        const result = await wsCall('room.permissions', body, {
+            match: (frame) => (frame.kind === 'room.members' || frame.kind === 'room.updated' ? { ok: true } : null),
+            timeoutMs: WS_CMD_TIMEOUT_MS,
+            fallbackOk: true,
+            requestId: extractRequestId(p),
+        });
+        return result.ok ? { ok: true } : result;
+    };
+
     const roomsInvite = async (payload) => {
         await ready;
         const p = isObject(payload) ? payload : {};
@@ -2919,6 +2941,7 @@ function createTogetherClient({
         roomsTransferHost,
         roomsKick,
         roomsMute,
+        roomsPermissions,
         roomsInvite,
         roomsRespondJoin,
         roomsUploadCover,

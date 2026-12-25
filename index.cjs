@@ -442,6 +442,7 @@ module.exports = function activate(api) {
   api.rpc.handle('together.rooms.transferHost', togetherCall('roomsTransferHost'));
   api.rpc.handle('together.rooms.kick', togetherCall('roomsKick'));
   api.rpc.handle('together.rooms.mute', togetherCall('roomsMute'));
+  api.rpc.handle('together.rooms.permissions', togetherCall('roomsPermissions'));
   api.rpc.handle('together.rooms.invite', togetherCall('roomsInvite'));
   api.rpc.handle('together.rooms.respondJoin', togetherCall('roomsRespondJoin'));
   api.rpc.handle('together.rooms.uploadCover', togetherCall('roomsUploadCover'));

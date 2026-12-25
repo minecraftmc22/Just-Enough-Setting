@@ -258,8 +258,8 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       room,
       self,
       isHost,
-      canPlay: isHost || Boolean(room.allowMemberPlayback),
-      canQueue: isHost || Boolean(room.allowMemberQueue),
+      canPlay: isHost || Boolean(room.allowMemberPlayback) || self?.playbackPermission === true,
+      canQueue: isHost || Boolean(room.allowMemberQueue) || self?.queuePermission === true,
       snap,
     };
   };
@@ -2728,10 +2728,18 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     const { room, isHost, snap } = roomRole();
     const members = Array.isArray(snap?.members) ? snap.members : [];
     const me = user();
+    const playbackHint = room?.allowMemberPlayback
+      ? t('together.room.permRoomWidePlayback')
+      : t('together.room.permPlaybackHint');
+    const queueHint = room?.allowMemberQueue
+      ? t('together.room.permRoomWideQueue')
+      : t('together.room.permQueueHint');
     const sig = JSON.stringify({
       roomId: room?.id || '', isHost, me: me?.id || '',
+      allowPlayback: Boolean(room?.allowMemberPlayback), allowQueue: Boolean(room?.allowMemberQueue),
       members: members.map((member) => [
         member?.id, member?.nickname, member?.username, member?.avatar, member?.online, member?.isHost, member?.muted,
+        Boolean(member?.playbackPermission), Boolean(member?.queuePermission),
       ]),
     });
     if (sig === roomMembersSig) return;
@@ -2745,6 +2753,8 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       if (member.isHost) badges.push(t('together.room.hostBadge'));
       if (isSelf) badges.push(t('together.room.selfBadge'));
       if (member.muted) badges.push(t('together.room.mutedBadge'));
+      if (!member.isHost && member.playbackPermission) badges.push(t('together.room.permBadgePlayback'));
+      if (!member.isHost && member.queuePermission) badges.push(t('together.room.permBadgeQueue'));
       const actions = [];
       if (!isSelf) {
         actions.push(createButton({
@@ -2753,6 +2763,47 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
         }));
       }
       if (isHost && !isSelf && !member.isHost) {
+        const updatePermission = async (field, next) => {
+          const payload = { userId: member.id };
+          payload[field] = next;
+          const result = await rpc('together.rooms.permissions', payload);
+          if (isFailure(result)) {
+            failToast(result);
+            return;
+          }
+          if (field === 'playback') {
+            if (next) toast(t('together.room.permPlaybackGranted', { name }), 'success');
+            else toast(t('together.room.permPlaybackRevoked', { name }), 'success');
+          } else if (next) {
+            toast(t('together.room.permQueueGranted', { name }), 'success');
+          } else {
+            toast(t('together.room.permQueueRevoked', { name }), 'success');
+          }
+          await refresh();
+        };
+        const createPermissionButton = ({ field, granted, label, grantedLabel, hint }) => {
+          const button = createButton({
+            label: granted ? grantedLabel : label,
+            title: hint,
+            onClick: () => { void updatePermission(field, !granted); },
+          });
+          if (granted) addClass(button, 'jes-tg-primary');
+          return button;
+        };
+        actions.push(createPermissionButton({
+          field: 'playback',
+          granted: Boolean(member.playbackPermission),
+          label: t('together.room.permPlayback'),
+          grantedLabel: t('together.room.permPlaybackOn'),
+          hint: playbackHint,
+        }));
+        actions.push(createPermissionButton({
+          field: 'queue',
+          granted: Boolean(member.queuePermission),
+          label: t('together.room.permQueue'),
+          grantedLabel: t('together.room.permQueueOn'),
+          hint: queueHint,
+        }));
         actions.push(createConfirmButton({
           label: t('together.room.transferHost'),
           confirmLabel: t('together.room.transferHostConfirm'),
