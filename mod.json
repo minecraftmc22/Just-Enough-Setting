@@ -2,7 +2,7 @@
   "folium": 1,
   "id": "just-enough-setting",
   "name": "Just Enough Setting（SMTC / Steam / 手机遥控 / 一起听）",
-  "version": "1.9.1",
+  "version": "1.9.2",
   "author": "Minecraftmc22",
   "description": "把 Windows SMTC 的标题 / 歌手 / 专辑三行、浏览器标签页标题、Steam「正在玩」交给同一套可拖拽片段自由编排（歌词、译文、进度条、自定义站名都能拼，歌词延迟自动排期）；另带局域网手机遥控，扫码配对即可控制播放、点歌、看封面与滚动歌词。还能连 Canopy-Server「一起听」：建/加入房间、共享队列与歌词、聊天私信、好友歌单。系统媒体默认不接管，需你明确同意后才生效。",
   "main": "index.cjs",

@@ -13,10 +13,11 @@ const VERSION = new URL(import.meta.url).search;
 
 const {
   TOKENS, copyText, createButton, createButtonRow, createConfirmButton, createDisclosure,
-  createSection, createSelect, createSlider, createSwitch, createTextarea, createTextInput,
+  createSelect, createSlider, createSwitch, createTextarea, createTextInput,
   debounce, el, setText,
 } = await import(`./dom.mjs${VERSION}`);
 const { renderQr } = await import(`./qr.mjs${VERSION}`);
+const { TOGETHER_STYLE } = await import(`./together-style.mjs${VERSION}`);
 
 const STATUS_POLL_MS = 1500;
 const MAX_MEMBERS_MIN = 2;
@@ -143,10 +144,42 @@ const isFocusedNode = (node) => {
   }
 };
 
+/** 给节点加 class（垫片没有 classList，直接改 className 两边都认）。 */
+const addClass = (node, ...names) => {
+  if (!node) return node;
+  const current = String(node.className || '').split(/\s+/).filter(Boolean);
+  names.forEach((name) => { if (name && !current.includes(name)) current.push(name); });
+  node.className = current.join(' ');
+  return node;
+};
+
+/** 设置节点的完整 class（用于切换 is-active 这类状态类）。 */
+const setClass = (node, ...names) => {
+  if (!node) return node;
+  node.className = names.filter(Boolean).join(' ');
+  return node;
+};
+
+/** 包一张卡片：结构统一由 .jes-tg-card 负责。 */
+const createCard = (...children) => {
+  const node = el('section', null, ...children);
+  return addClass(node, 'jes-tg-card');
+};
+
+/** 卡片标题文本。 */
+const createCardTitle = (text) => addClass(el('div', null, text), 'jes-tg-card-title');
+
 export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
-  const section = createSection(t('together.title'), t('together.subtitle'));
-  const root = section.root;
-  const body = section.body;
+  const root = el('section');
+  addClass(root, 'jes-tg');
+  root.style.width = '100%';
+  root.style.maxWidth = '1100px';
+  root.style.margin = '0 auto';
+  root.style.boxSizing = 'border-box';
+  const styleNode = el('style', null, TOGETHER_STYLE);
+  root.append(styleNode);
+  const body = el('div');
+  addClass(body, 'jes-tg-body');
   const cleanups = [];
 
   let disposed = false;
@@ -338,17 +371,17 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
 
   const makeButtonRow = (...children) => createButtonRow(...children);
 
-  const loadingText = el('div', { fontSize: '11px', opacity: TOKENS.muted, lineHeight: '1.5' }, t('together.loading'));
+  const loadingText = addClass(el('div', null, t('together.loading')), 'jes-tg-empty');
 
   // ---------------------------------------------------------------- 连接状态
   const connectionDot = el('span', {
     width: '8px', height: '8px', borderRadius: '50%', background: TOKENS.muted, display: 'inline-block', flex: '0 0 auto',
   });
   const connectionText = el('span', { fontSize: '11px', opacity: '0.85' }, '—');
-  const connectionRow = el('div', { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
+  const connectionRow = addClass(el('div', { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
     connectionDot,
     el('span', { fontSize: '11px', opacity: TOKENS.muted }, `${t('together.connection.label')}:`),
-    connectionText);
+    connectionText), 'jes-tg-pill');
 
   const renderConnection = () => {
     const connection = status?.connection || {};
@@ -479,7 +512,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       onEnter: () => { void save(); },
     });
     const hint = el('div', { fontSize: '11px', opacity: TOKENS.muted, lineHeight: '1.45' }, '');
-    const button = createButton({ label: t('together.auth.saveServer'), onClick: () => { void save(); } });
+    const button = addClass(createButton({ label: t('together.auth.saveServer'), onClick: () => { void save(); } }), 'jes-tg-primary');
     const save = async () => {
       const url = String(input.value || '').trim().replace(/\/+$/, '');
       if (!/^https?:\/\/\S+$/i.test(url)) {
@@ -500,11 +533,11 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       await refresh();
       return true;
     };
-    const root = el('div', { display: 'flex', flexDirection: 'column', gap: '6px' },
+    const root = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '8px' },
       input.root,
       warning,
       makeButtonRow(button),
-      hint);
+      hint), 'jes-tg-server-editor');
     return {
       root,
       input,
@@ -520,10 +553,10 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     };
   };
 
-  const authPane = el('div', { display: 'none', flexDirection: 'column', gap: '10px' });
+  const authPane = addClass(el('div', { display: 'none', flexDirection: 'column', gap: '12px' }), 'jes-tg-auth');
   const authServer = createServerEditor();
-  const loginTabButton = createButton({ label: t('together.auth.modeLogin'), onClick: () => setAuthMode('login') });
-  const registerTabButton = createButton({ label: t('together.auth.modeRegister'), onClick: () => setAuthMode('register') });
+  const loginTabButton = addClass(createButton({ label: t('together.auth.modeLogin'), onClick: () => setAuthMode('login') }), 'jes-tg-seg-btn');
+  const registerTabButton = addClass(createButton({ label: t('together.auth.modeRegister'), onClick: () => setAuthMode('register') }), 'jes-tg-seg-btn');
   const authUsername = createTextInput({
     label: t('together.auth.username'),
     description: t('together.auth.usernameHint'),
@@ -545,8 +578,9 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     maxLength: 32,
     onEnter: () => { void submitAuth(); },
   });
-  const authSubmitButton = createButton({ label: t('together.auth.loginButton'), onClick: () => { void submitAuth(); } });
-  const authMessage = el('div', { fontSize: '11px', lineHeight: '1.5', minHeight: '16px' }, '');
+  addClass(authNickname.root, 'jes-tg-span-all');
+  const authSubmitButton = addClass(createButton({ label: t('together.auth.loginButton'), onClick: () => { void submitAuth(); } }), 'jes-tg-primary');
+  const authMessage = addClass(el('div', { fontSize: '11px', lineHeight: '1.5', minHeight: '16px' }, ''), 'jes-tg-auth-message');
 
   // ---------------------------------------------------------------- 功能门（三份文件同意）
   // 使用任何一起听功能前，必须先读完并同意《用户协议》《隐私政策》《免责声明》：
@@ -708,16 +742,13 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     renderGate();
   }
 
-  const gateTitle = el('div', { fontSize: '13px', fontWeight: '600', lineHeight: '1.5' }, t('together.consent.title'));
-  const gateIntro = el('div', { fontSize: '11px', opacity: TOKENS.muted, lineHeight: '1.5' }, t('together.consent.intro'));
+  const gateTitle = addClass(el('div', { lineHeight: '1.5' }, t('together.consent.title')), 'jes-tg-gate-title');
+  const gateIntro = addClass(el('div', { lineHeight: '1.5' }, t('together.consent.intro')), 'jes-tg-muted');
 
   const gateTabButtons = new Map();
-  const gateTabsRow = el('div', { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' });
+  const gateTabsRow = addClass(el('div'), 'jes-tg-segmented');
   CONSENT_DOC_IDS.forEach((id) => {
-    const button = el('button', {
-      fontFamily: TOKENS.font, fontSize: '11px', lineHeight: '1.4', padding: '4px 10px', borderRadius: '999px',
-      border: TOKENS.border, background: 'transparent', color: 'inherit', cursor: 'pointer', whiteSpace: 'nowrap',
-    }, t(CONSENT_DOC_LABEL_KEYS[id]));
+    const button = addClass(el('button', { fontFamily: TOKENS.font }, t(CONSENT_DOC_LABEL_KEYS[id])), 'jes-tg-seg-btn');
     button.type = 'button';
     button.addEventListener('click', () => {
       gateState.activeDoc = id;
@@ -727,19 +758,17 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     gateTabsRow.append(button);
   });
 
-  const gateDocBody = el('div', {
+  const gateDocBody = addClass(el('div', {
     maxHeight: '220px', overflowY: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-    fontSize: '11px', lineHeight: '1.55', padding: '6px 8px', borderRadius: '8px',
-    border: TOKENS.border, background: TOKENS.soft,
-  }, '');
-  const gateDocMeta = el('div', { fontSize: '11px', opacity: TOKENS.muted, lineHeight: '1.45' }, '');
+  }, ''), 'jes-tg-doc');
+  const gateDocMeta = addClass(el('div', { lineHeight: '1.45' }, ''), 'jes-tg-muted');
   const gateRefreshButton = createButton({
     label: t('together.action.refresh'),
     onClick: () => { void evaluateGate(true); },
   });
-  const gateDocMetaRow = el('div', { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+  const gateDocMetaRow = addClass(el('div', { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
     gateDocMeta,
-    gateRefreshButton);
+    gateRefreshButton), 'jes-tg-card-head');
 
   const gateCheckbox = el('input', { flex: '0 0 auto', width: '16px', height: '16px', accentColor: TOKENS.accent, cursor: 'pointer', margin: '0' });
   gateCheckbox.type = 'checkbox';
@@ -748,38 +777,36 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     gateState.agreed = gateCheckbox.checked === true;
     renderGate();
   });
-  const gateConsentRow = el('label', {
-    display: 'flex', alignItems: 'flex-start', gap: '6px', cursor: 'pointer', fontSize: '12px', lineHeight: '1.5',
-  }, gateCheckbox, t('together.consent.checkboxLabel'));
+  const gateConsentRow = addClass(el('label', {
+    display: 'flex', alignItems: 'flex-start', gap: '6px', cursor: 'pointer', lineHeight: '1.5',
+  }, gateCheckbox, t('together.consent.checkboxLabel')), 'jes-tg-checkrow');
 
-  const gateAcceptButton = createButton({ label: t('together.consent.accept'), onClick: () => { void acceptConsent(); } });
+  const gateAcceptButton = addClass(createButton({ label: t('together.consent.accept'), onClick: () => { void acceptConsent(); } }), 'jes-tg-primary');
   const gateDeclineButton = createButton({ label: t('together.consent.decline'), onClick: () => { declineConsent(); } });
-  const gateActionsRow = el('div', { display: 'flex', gap: '6px', flexWrap: 'wrap' }, gateAcceptButton, gateDeclineButton);
-  const gateDeclinedBlock = el('div', { display: 'none', flexDirection: 'column', gap: '6px' },
+  const gateActionsRow = addClass(el('div'), 'jes-tg-form-actions');
+  gateActionsRow.append(gateAcceptButton, gateDeclineButton);
+  const gateDeclinedBlock = addClass(el('div', { display: 'none', flexDirection: 'column', gap: '6px' },
     el('div', { fontSize: '12px', fontWeight: '600' }, t('together.consent.declinedTitle')),
     el('div', { fontSize: '11px', opacity: TOKENS.muted, lineHeight: '1.5' }, t('together.consent.declinedHint')),
-    createButton({ label: t('together.consent.reRead'), onClick: () => { resumeGate(); } }));
+    createButton({ label: t('together.consent.reRead'), onClick: () => { resumeGate(); } })), 'jes-tg-declined');
 
-  const gateContent = el('div', { display: 'flex', flexDirection: 'column', gap: '8px' },
+  const gateContent = el('div', { display: 'flex', flexDirection: 'column', gap: '10px' },
     gateTabsRow,
     gateDocBody,
     gateDocMetaRow,
     gateConsentRow,
     gateActionsRow);
-  const gateBox = el('div', {
+  const gateBox = addClass(el('div', {
     display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px',
     border: TOKENS.border, borderRadius: TOKENS.radius, background: TOKENS.softer,
-  }, gateTitle, gateIntro, gateContent, gateDeclinedBlock);
-  const consentPane = el('div', { display: 'none', flexDirection: 'column', gap: '8px' }, gateBox);
+  }, gateTitle, gateIntro, gateContent, gateDeclinedBlock), 'jes-tg-card', 'jes-tg-gate');
+  const consentPane = addClass(el('div', { display: 'none', flexDirection: 'column', gap: '8px' }, gateBox), 'jes-tg-consent');
 
   function renderGate() {
     const declined = gateState.declined;
     gateTabButtons.forEach((button, id) => {
       const active = id === gateState.activeDoc;
-      button.style.borderColor = active ? TOKENS.accent : 'rgba(127, 127, 127, 0.26)';
-      button.style.background = active ? 'rgba(127, 127, 127, 0.18)' : TOKENS.soft;
-      button.style.fontWeight = active ? '600' : '400';
-      button.style.opacity = active ? '1' : '0.8';
+      setClass(button, 'jes-tg-seg-btn', active ? 'is-active' : '');
       button.disabled = declined || gateState.acceptBusy;
     });
     gateContent.style.display = declined ? 'none' : 'flex';
@@ -814,10 +841,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     authServer.sync();
     const login = authMode === 'login';
     const paintTab = (button, active) => {
-      button.style.borderColor = active ? TOKENS.accent : 'rgba(127, 127, 127, 0.26)';
-      button.style.background = active ? 'rgba(127, 127, 127, 0.18)' : TOKENS.soft;
-      button.style.fontWeight = active ? '600' : '400';
-      button.style.opacity = active ? '1' : '0.8';
+      setClass(button, 'jes-tg-seg-btn', active ? 'is-active' : '');
     };
     paintTab(loginTabButton, login);
     paintTab(registerTabButton, !login);
@@ -878,23 +902,24 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     void refreshPublicRooms(true);
   };
 
+  const authTabs = addClass(el('div'), 'jes-tg-segmented');
+  authTabs.append(loginTabButton, registerTabButton);
+  const authFields = addClass(el('div'), 'jes-tg-form-grid');
+  authFields.append(authUsername.root, authPassword.root, authNickname.root);
+  const authActions = addClass(el('div'), 'jes-tg-form-actions');
+  authActions.append(authSubmitButton);
   authPane.append(
-    authServer.root,
-    el('div', { display: 'flex', gap: '6px', flexWrap: 'wrap' }, loginTabButton, registerTabButton),
-    authUsername.root,
-    authPassword.root,
-    authNickname.root,
-    authSubmitButton,
-    authMessage,
+    addClass(createCard(authTabs, authFields, authActions, authMessage), 'jes-tg-auth-card'),
+    addClass(el('div', null, authServer.root), 'jes-tg-card', 'jes-tg-server-card'),
   );
 
   // ---------------------------------------------------------------- 已登录外壳
-  const mainPane = el('div', { display: 'none', flexDirection: 'column', gap: '10px' });
+  const mainPane = addClass(el('div', { display: 'none', flexDirection: 'column', gap: '12px' }), 'jes-tg-main');
 
-  const avatarHost = el('div', { display: 'flex', alignItems: 'center', flex: '0 0 auto' });
-  const profileName = el('div', { fontSize: '13px', fontWeight: '600' }, '');
-  const profileHandle = el('div', { fontSize: '11px', opacity: TOKENS.muted }, '');
-  const profileLogoutButton = createConfirmButton({
+  const avatarHost = addClass(el('div', { display: 'flex', alignItems: 'center', flex: '0 0 auto' }), 'jes-tg-avatar');
+  const profileName = addClass(el('div', {}, ''), 'jes-tg-user-name');
+  const profileHandle = addClass(el('div', {}, ''), 'jes-tg-user-handle');
+  const profileLogoutButton = addClass(createConfirmButton({
     label: t('together.profile.logout'),
     confirmLabel: t('together.profile.logoutConfirm'),
     onConfirm: async () => {
@@ -907,12 +932,14 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       resetSessionState();
       await refresh();
     },
-  });
+  }), 'jes-tg-ghost');
   const profileServer = createServerEditor();
   const profileServerDisclosure = createDisclosure(t('together.profile.server'));
+  const profileServerSummary = profileServerDisclosure.root.children[0];
+  addClass(profileServerDisclosure.root, 'jes-tg-disclosure');
   profileServerDisclosure.body.append(
     profileServer.root,
-    el('div', { fontSize: '11px', opacity: TOKENS.muted, lineHeight: '1.45' }, t('together.profile.serverHint')));
+    addClass(el('div', {}, t('together.profile.serverHint')), 'jes-tg-muted'));
 
   // ---------------------------------------------------------------- 个人资料
   let profileNicknameDirty = false;
@@ -1033,24 +1060,24 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
   });
 
   const profileEditorDisclosure = createDisclosure(t('together.profile.edit'));
+  const profileEditorSummary = profileEditorDisclosure.root.children[0];
+  addClass(profileEditorDisclosure.root, 'jes-tg-disclosure');
+  addClass(profileNicknameInput.root, 'jes-tg-span-all');
+  const profileFieldsGrid = addClass(el('div'), 'jes-tg-form-grid');
+  profileFieldsGrid.append(profileNicknameInput.root, profileOldPassword.root, profileNewPassword.root);
   profileEditorDisclosure.body.append(
-    profileNicknameInput.root,
-    makeButtonRow(profileNicknameButton),
-    el('div', { fontSize: '12px', fontWeight: '600', marginTop: '2px' }, t('together.profile.avatar')),
-    el('div', { fontSize: '11px', opacity: TOKENS.muted, lineHeight: '1.45' }, t('together.profile.avatarHint')),
+    profileFieldsGrid,
+    addClass(makeButtonRow(profileNicknameButton, profilePasswordButton), 'jes-tg-form-actions'),
+    addClass(el('div', {}, t('together.profile.avatar')), 'jes-tg-card-title'),
+    addClass(el('div', {}, t('together.profile.avatarHint')), 'jes-tg-muted'),
     makeButtonRow(profileAvatarButton, profileClearAvatarButton, profileAvatarInput),
-    profileOldPassword.root,
-    profileNewPassword.root,
-    makeButtonRow(profilePasswordButton),
   );
 
-  const profileHeader = el('div', { display: 'flex', flexDirection: 'column', gap: '8px' },
-    el('div', { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' },
-      avatarHost,
-      el('div', { display: 'flex', flexDirection: 'column', gap: '1px', flex: '1 1 auto', minWidth: '120px' }, profileName, profileHandle),
-      profileLogoutButton),
-    profileServerDisclosure.root,
-    profileEditorDisclosure.root);
+  const profileUserInfo = el('div', { display: 'flex', flexDirection: 'column', gap: '1px', flex: '1 1 auto', minWidth: '120px' },
+    profileName, profileHandle);
+  const profileUserChip = addClass(el('div', null, avatarHost, profileUserInfo, profileLogoutButton), 'jes-tg-userchip');
+  const profileAccountTools = addClass(el('div', null, profileServerDisclosure.root, profileEditorDisclosure.root), 'jes-tg-account-tools');
+  const profileHeader = addClass(el('div', null, profileUserChip, profileAccountTools), 'jes-tg-accountbar');
 
   let avatarSig = '';
   const renderAvatar = (me) => {
@@ -1063,23 +1090,22 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     avatarHost.replaceChildren(createAvatarNode({ avatar, name, size: 36 }));
   };
 
-  const announcementText = el('div', { fontSize: '12px', lineHeight: '1.5', flex: '1 1 auto' }, '');
+  const announcementText = addClass(el('div', { flex: '1 1 auto' }, ''), 'jes-tg-announcement-text');
   let announcementSig = '';
   let dismissedAnnouncementId = null;
-  const announcementCloseButton = createButton({
+  const announcementCloseButton = addClass(createButton({
     label: t('together.announcement.dismiss'),
     onClick: () => {
       dismissedAnnouncementId = announcementSig;
       announcementBanner.style.display = 'none';
     },
-  });
-  const announcementBanner = el('div', {
+  }), 'jes-tg-ghost');
+  const announcementBanner = addClass(el('div', {
     display: 'none', alignItems: 'center', gap: '8px', flexWrap: 'wrap',
-    padding: '6px 10px', borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
   },
   el('span', { fontSize: '11px', fontWeight: '600' }, t('together.announcement.title')),
   announcementText,
-  announcementCloseButton);
+  announcementCloseButton), 'jes-tg-announcement');
 
   const renderAnnouncement = () => {
     const value = status?.announcement;
@@ -1100,6 +1126,10 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     const username = String(me.username || '');
     setText(profileName, nickname);
     setText(profileHandle, username ? `@${username}` : '');
+    const serverUrl = String(status?.serverUrl || status?.defaultServerUrl || '');
+    setText(profileServerSummary, serverUrl ? `${t('together.profile.server')} · ${serverUrl}` : t('together.profile.server'));
+    const displayName = String(me.nickname || me.username || '');
+    setText(profileEditorSummary, displayName ? `${t('together.profile.edit')} · ${displayName}` : t('together.profile.edit'));
     renderAvatar(me);
     profileServer.sync();
     if (!profileNicknameDirty && !isFocusedNode(profileNicknameInput.input)) {
@@ -1109,38 +1139,30 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
 
   // ---------------------------------------------------------------- 标签页
   const TABS = ['lobby', 'room', 'friends', 'dm', 'playlists', 'history', 'notifications', 'diagnostics'];
-  const tabNav = el('div', { display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', padding: '4px 0' });
+  const tabNav = addClass(el('div'), 'jes-tg-tabs');
   const tabButtons = new Map();
   const tabBadges = new Map();
   const panes = new Map();
   TABS.forEach((id) => {
-    const badge = el('span', {
-      position: 'absolute', top: '-5px', right: '-5px', display: 'none',
-      fontSize: '10px', fontWeight: '600', padding: '0 5px', borderRadius: '999px',
-      background: TOKENS.accent, color: '#ffffff', minWidth: '14px', textAlign: 'center',
-      pointerEvents: 'none',
-    }, '');
-    const button = el('button', {
-      fontFamily: TOKENS.font, fontSize: '11px', lineHeight: '1.4', padding: '4px 10px', borderRadius: '999px',
-      border: TOKENS.border, background: 'transparent', color: 'inherit', cursor: 'pointer', whiteSpace: 'nowrap',
-      display: 'inline-flex', alignItems: 'center', gap: '4px',
-    }, t(`together.tab.${id}`));
+    const badge = addClass(el('span', { display: 'none' }, ''), 'jes-tg-tab-badge');
+    const button = addClass(el('button', {}, t(`together.tab.${id}`)), 'jes-tg-tab');
     button.type = 'button';
     button.addEventListener('click', () => selectTab(id));
     tabButtons.set(id, button);
     tabBadges.set(id, badge);
-    tabNav.append(el('span', { position: 'relative', display: 'inline-flex' }, button, badge));
-    panes.set(id, el('div', { display: 'none', flexDirection: 'column', gap: '10px' }));
+    const tabWrap = addClass(el('span', null, button, badge), 'jes-tg-tab-wrap');
+    tabNav.append(tabWrap);
+    const pane = addClass(el('div', { display: 'none' }), 'jes-tg-pane');
+    pane.style.flexDirection = 'column';
+    pane.style.gap = '14px';
+    panes.set(id, pane);
   });
 
   const applyTabVisibility = () => {
     TABS.forEach((id) => {
       const button = tabButtons.get(id);
       const active = id === activeTab;
-      button.style.borderColor = active ? TOKENS.accent : 'rgba(127, 127, 127, 0.26)';
-      button.style.background = active ? 'rgba(127, 127, 127, 0.18)' : 'transparent';
-      button.style.fontWeight = active ? '600' : '400';
-      button.style.opacity = active ? '1' : '0.75';
+      setClass(button, 'jes-tg-tab', active ? 'is-active' : '');
       panes.get(id).style.display = active ? 'flex' : 'none';
     });
   };
@@ -1216,13 +1238,13 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       await refresh();
     },
   );
-  const refreshRoomsButton = createButton({ label: t('together.action.refresh'), onClick: () => { void refreshPublicRooms(true); } });
-  const publicRoomsHost = el('div', { display: 'flex', flexDirection: 'column', gap: '6px' });
-  const publicRoomsMessage = el('div', { fontSize: '11px', opacity: TOKENS.muted, display: 'none' });
+  const refreshRoomsButton = addClass(createButton({ label: t('together.action.refresh'), onClick: () => { void refreshPublicRooms(true); } }), 'jes-tg-ghost');
+  const publicRoomsHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '6px' }), 'jes-tg-list');
+  const publicRoomsMessage = addClass(el('div', { display: 'none' }), 'jes-tg-empty');
   const publicRoomRows = new Map();
-  const publicRoomsHeader = el('div', { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' },
-    el('div', { fontSize: '12px', fontWeight: '600' }, t('together.lobby.publicRooms')),
-    refreshRoomsButton);
+  const publicRoomsHeader = addClass(el('div', { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' },
+    createCardTitle(t('together.lobby.publicRooms')),
+    refreshRoomsButton), 'jes-tg-card-head');
 
   const joinCodeInput = createTextInput({
     label: t('together.lobby.codeLabel'),
@@ -1240,13 +1262,14 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     label: t('together.lobby.joinMessage'),
     placeholder: t('together.lobby.joinMessagePlaceholder'),
   });
-  const joinByCodeButton = createButton({ label: t('together.lobby.joinButton'), onClick: () => { void submitJoinByCode(); } });
-  const joinByCodeBox = el('div', { display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px', borderRadius: '8px', border: TOKENS.border, background: TOKENS.softer },
-    el('div', { fontSize: '12px', fontWeight: '600' }, t('together.lobby.joinByCode')),
-    joinCodeInput.root,
-    joinPasswordInput.root,
-    joinMessageInput.root,
-    makeButtonRow(joinByCodeButton));
+  const joinByCodeButton = addClass(createButton({ label: t('together.lobby.joinButton'), onClick: () => { void submitJoinByCode(); } }), 'jes-tg-primary');
+  addClass(joinCodeInput.root, 'jes-tg-span-all');
+  const joinFields = addClass(el('div', null, joinCodeInput.root, joinPasswordInput.root, joinMessageInput.root), 'jes-tg-form-grid');
+  const joinActions = addClass(el('div', null, joinByCodeButton), 'jes-tg-form-actions');
+  const joinByCodeBox = addClass(el('section', null,
+    createCardTitle(t('together.lobby.joinByCode')),
+    joinFields,
+    joinActions), 'jes-tg-card', 'jes-tg-join-card');
 
   const createRoomDisclosure = createDisclosure(t('together.lobby.createRoom'));
   const createTitleInput = createTextInput({ label: t('together.field.title'), placeholder: t('together.field.titlePlaceholder'), maxLength: 60 });
@@ -1328,41 +1351,43 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     el('div', { fontSize: '12px' }, t('together.field.cover')),
     el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('together.field.coverHint')),
     makeButtonRow(createCoverButton, createCoverName, createCoverInput));
-  const createRoomButton = createButton({ label: t('together.lobby.createButton'), onClick: () => { void submitCreateRoom(); } });
-  createRoomDisclosure.body.append(
+  const createRoomButton = addClass(createButton({ label: t('together.lobby.createButton'), onClick: () => { void submitCreateRoom(); } }), 'jes-tg-primary');
+  addClass(createRoomDisclosure.root, 'jes-tg-disclosure', 'jes-tg-side-disclosure', 'jes-tg-create-room');
+  const createFields = addClass(el('div', null,
     createTitleInput.root,
-    createPublicSwitch.root,
+    createDescriptionInput.root,
     createMaxMembersInput.root,
+    createPasswordInput.root,
+    createThemeInput.root,
+    createSlowModeSelect.root), 'jes-tg-form-grid');
+  const createSwitches = addClass(el('div', null,
+    createPublicSwitch.root,
     createPlaybackSwitch.root,
     createQueueSwitch.root,
-    createPasswordInput.root,
     createFriendsSwitch.root,
     createApprovalSwitch.root,
-    createInitialQueueSwitch.root,
-    createAnnouncementField,
-    createDescriptionInput.root,
-    createThemeInput.root,
-    createSlowModeSelect.root,
-    createCoverField,
-    makeButtonRow(createRoomButton),
-  );
+    createInitialQueueSwitch.root), 'jes-tg-switch-grid');
+  const createExtras = addClass(el('div', null, createAnnouncementField, createCoverField), 'jes-tg-form-stack', 'jes-tg-span-all');
+  const createActions = addClass(makeButtonRow(createRoomButton), 'jes-tg-form-actions');
+  createRoomDisclosure.body.append(createFields, createSwitches, createExtras, createActions);
 
-  lobbyPane.append(
-    el('div', { display: 'flex', flexDirection: 'column', gap: '4px' }, autoRejoinSwitch.root, soundSwitch.root),
-    publicRoomsHeader,
-    publicRoomsHost,
-    publicRoomsMessage,
-    joinByCodeBox,
-    createRoomDisclosure.root,
-  );
+  const lobbySettingsCard = addClass(el('section', null,
+    createCardTitle(t('together.lobby.settings')),
+    autoRejoinSwitch.root,
+    soundSwitch.root), 'jes-tg-card', 'jes-tg-settings-card');
+  const publicRoomsCard = addClass(el('section', null, publicRoomsHeader, publicRoomsMessage, publicRoomsHost), 'jes-tg-card', 'jes-tg-public-rooms');
+  const lobbyLobbyCol = addClass(el('div', null, publicRoomsCard, joinByCodeBox), 'jes-tg-col');
+  const lobbySideCol = addClass(el('div', null, lobbySettingsCard, createRoomDisclosure.root), 'jes-tg-col');
+  const lobbyGrid = addClass(el('div', null, lobbyLobbyCol, lobbySideCol), 'jes-tg-grid', 'jes-tg-lobby-grid');
+  lobbyPane.append(lobbyGrid);
 
   // 公开房间按 room.id 复用行：轮询只更新行里的文本/封面，不重建 DOM，
   // 房间密码输入框里正在打的内容与焦点因此不会被 1.5 秒一次的刷新冲掉。
   const buildPublicRoomRow = () => {
-    const coverWrap = el('span', {
+    const coverWrap = addClass(el('span', {
       width: '38px', height: '38px', borderRadius: '6px', overflow: 'hidden', flex: '0 0 auto',
       background: TOKENS.soft, display: 'none',
-    });
+    }), 'jes-tg-room-cover');
     const coverImg = el('img', { width: '38px', height: '38px', objectFit: 'cover', display: 'block' });
     coverImg.addEventListener('error', () => {
       try { coverWrap.style.display = 'none'; } catch { /* noop */ }
@@ -1391,17 +1416,16 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
         });
       },
     });
-    const actionsRow = el('div', { display: 'flex', gap: '6px', alignItems: 'flex-end', flexWrap: 'wrap' }, passwordSlot, joinButton);
-    row.root = el('div', {
-      display: 'flex', gap: '8px', alignItems: 'flex-start', padding: '6px 8px',
-      border: TOKENS.border, borderRadius: '8px', background: TOKENS.soft,
+    const actionsRow = addClass(el('div', { display: 'flex', gap: '6px', alignItems: 'flex-end', flexWrap: 'wrap' }, passwordSlot, joinButton), 'jes-tg-row-actions');
+    row.root = addClass(el('div', {
+      display: 'flex', gap: '8px', alignItems: 'flex-start',
     },
     coverWrap,
     el('div', { display: 'flex', flexDirection: 'column', gap: '4px', flex: '1 1 auto', minWidth: '0' },
       el('div', { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }, themeDot, titleEl, badgesEl),
       metaEl,
       songEl,
-      actionsRow));
+      actionsRow)), 'jes-tg-list-item', 'jes-tg-room-item');
     return row;
   };
 
@@ -1655,11 +1679,11 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
 
   // ---------------------------------------------------------------- 房间
   const roomPane = panes.get('room');
-  const roomEmpty = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' },
-    el('div', { fontSize: '12px', fontWeight: '600' }, t('together.room.none')),
-    el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('together.room.noneHint')));
-  const roomContent = el('div', { display: 'none', flexDirection: 'column', gap: '10px' });
-  const roomHeaderHost = el('div', { display: 'flex', flexDirection: 'column', gap: '6px' });
+  const roomEmpty = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '6px' },
+    addClass(el('div', {}, t('together.room.none')), 'jes-tg-card-title'),
+    addClass(el('div', {}, t('together.room.noneHint')), 'jes-tg-muted')), 'jes-tg-card', 'jes-tg-empty-state');
+  const roomContent = addClass(el('div', { display: 'none', flexDirection: 'column', gap: '10px' }), 'jes-tg-room-content');
+  const roomHeaderHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '6px' }), 'jes-tg-room-hero-host');
   const roomLeaveButton = createConfirmButton({
     label: t('together.room.leave'),
     confirmLabel: t('together.room.leaveConfirm'),
@@ -1675,29 +1699,29 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       await refresh();
     },
   });
-  const roomTopRow = el('div', { display: 'flex', justifyContent: 'flex-end', gap: '8px' }, roomLeaveButton);
+  const roomTopRow = addClass(el('div'), 'jes-tg-room-toolbar');
+  roomTopRow.append(roomLeaveButton);
 
-  const roomInfoHost = el('div', { display: 'flex', flexDirection: 'column', gap: '6px' });
-  const membersTitle = el('div', { fontSize: '12px', fontWeight: '600' }, t('together.room.members'));
-  const membersHost = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
-  const joinRequestsTitle = el('div', { fontSize: '12px', fontWeight: '600' }, t('together.room.joinRequests'));
-  const joinRequestsHost = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
-  const roomSettingsHost = el('div', { display: 'flex', flexDirection: 'column', gap: '6px' });
+  const membersTitle = createCardTitle(t('together.room.members'));
+  const membersHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '4px' }), 'jes-tg-list');
+  const joinRequestsTitle = addClass(el('div', {}, t('together.room.joinRequests')), 'jes-tg-subtitle-heading');
+  const joinRequestsHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '4px' }), 'jes-tg-list');
+  const roomSettingsHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '6px' }), 'jes-tg-settings-host');
 
-  const playbackTitle = el('div', { fontSize: '12px', fontWeight: '600' }, t('together.room.playback'));
-  const nowSongText = el('div', { fontSize: '12px', fontWeight: '600' }, t('together.room.noSong'));
-  const playbackRoleText = el('div', { fontSize: '11px', opacity: TOKENS.muted }, '');
+  const playbackTitle = createCardTitle(t('together.room.playback'));
+  const nowSongText = addClass(el('div', {}, t('together.room.noSong')), 'jes-tg-now-song');
+  const playbackRoleText = addClass(el('div', { opacity: TOKENS.muted }, ''), 'jes-tg-role-pill');
   const prevButton = createButton({ label: t('together.room.playbackPrev'), onClick: () => { void playbackCommand('previous'); } });
   const backButton = createButton({ label: t('together.room.playbackBackward'), onClick: () => { void seekPlaybackBy(-10); } });
-  const playPauseButton = createButton({ label: t('together.room.playbackPlay'), onClick: () => { void togglePlayback(); } });
+  const playPauseButton = addClass(createButton({ label: t('together.room.playbackPlay'), onClick: () => { void togglePlayback(); } }), 'jes-tg-primary');
   const forwardButton = createButton({ label: t('together.room.playbackForward'), onClick: () => { void seekPlaybackBy(10); } });
   const nextButton = createButton({ label: t('together.room.playbackNext'), onClick: () => { void playbackCommand('next'); } });
   const favoriteButton = createButton({ label: t('together.room.favorite'), onClick: () => { void toggleCurrentFavorite(); } });
   const loopButton = createButton({ label: t('together.room.loopOff'), onClick: () => { void cycleLoopMode(); } });
   const shuffleButton = createButton({ label: t('together.room.shuffle'), onClick: () => { void playbackCommand('shuffle'); } });
-  const playbackControls = makeButtonRow(
+  const playbackControls = addClass(makeButtonRow(
     prevButton, backButton, playPauseButton, forwardButton, nextButton, favoriteButton, loopButton, shuffleButton,
-  );
+  ), 'jes-tg-controls');
   const progressFill = el('div', { height: '4px', width: '0%', background: TOKENS.accent, borderRadius: '999px' });
   const progressTrack = el('div', {
     height: '4px', borderRadius: '999px', background: TOKENS.soft, overflow: 'hidden', width: '100%',
@@ -1705,7 +1729,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
   const positionText = el('span', {
     fontSize: '11px', opacity: TOKENS.muted, fontVariantNumeric: 'tabular-nums',
   }, `0:00 / --:--`);
-  const progressRow = el('div', { display: 'flex', flexDirection: 'column', gap: '2px' }, progressTrack, positionText);
+  const progressRow = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '2px' }, progressTrack, positionText), 'jes-tg-progress');
 
   const manualMatchButton = createButton({ label: t('together.room.manualMatch'), onClick: () => { void runManualSearch(); } });
   const manualMatchHint = el('div', { fontSize: '11px', opacity: TOKENS.muted, lineHeight: '1.45' }, '');
@@ -1759,12 +1783,12 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     },
   });
 
-  const lyricsTitle = el('div', { fontSize: '12px', fontWeight: '600' }, t('together.room.lyrics'));
-  const lyricsSourceText = el('div', { fontSize: '11px', opacity: TOKENS.muted }, '');
-  const lyricsHost = el('div', {
+  const lyricsTitle = createCardTitle(t('together.room.lyrics'));
+  const lyricsSourceText = addClass(el('div', {}, ''), 'jes-tg-muted');
+  const lyricsHost = addClass(el('div', {
     display: 'flex', flexDirection: 'column', gap: '3px', maxHeight: '170px', overflowY: 'auto',
     padding: '4px 6px', borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
-  });
+  }), 'jes-tg-lyrics-host');
   let lyricsData = { songKey: '', lines: [], source: 'none', currentIndex: null };
   let lyricsSig = '';
   let lyricLineNodes = [];
@@ -1883,9 +1907,9 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     }
   };
 
-  const queueTitle = el('div', { fontSize: '12px', fontWeight: '600' }, t('together.room.queue'));
-  const queueHint = el('div', { fontSize: '11px', opacity: TOKENS.muted, lineHeight: '1.45' }, t('together.room.queueSyncHint'));
-  const queueHost = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
+  const queueTitle = createCardTitle(t('together.room.queue'));
+  const queueHint = addClass(el('div', {}, t('together.room.queueSyncHint')), 'jes-tg-muted');
+  const queueHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '4px' }), 'jes-tg-list');
   const searchInput = createTextInput({
     label: t('together.room.search'),
     placeholder: t('together.room.searchPlaceholder'),
@@ -1901,11 +1925,11 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     ],
     onChange: (value) => { searchProvider = value; },
   });
-  const searchButton = createButton({ label: t('together.room.searchButton'), onClick: () => { void runSearch(); } });
-  const searchResultsHost = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
+  const searchButton = addClass(createButton({ label: t('together.room.searchButton'), onClick: () => { void runSearch(); } }), 'jes-tg-primary');
+  const searchResultsHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '4px' }), 'jes-tg-list');
   let searchState = { searchId: '', results: [], providers: [], loading: false, error: '', query: '' };
   let searchSig = '';
-  const applyPlaylistHost = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
+  const applyPlaylistHost = addClass(el('div'), 'jes-tg-inline-form');
   let applyPlaylistSig = '';
   let selectedPlaylistId = '';
 
@@ -1949,7 +1973,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     placeholder: t('together.room.playlistNamePlaceholder'),
     maxLength: 60,
   });
-  const saveQueuePlaylistButton = createButton({
+  const saveQueuePlaylistButton = addClass(createButton({
     label: t('together.room.savePlaylist'),
     onClick: async () => {
       const { room, snap } = roomRole();
@@ -1969,66 +1993,49 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       toast(t('together.room.playlistSaved'), 'success');
       await refreshPlaylists(true);
     },
-  });
+  }), 'jes-tg-primary');
 
-  const favoritesTitle = el('div', { fontSize: '12px', fontWeight: '600' }, t('together.room.favorites'));
-  const favoritesHost = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
+  const favoritesTitle = createCardTitle(t('together.room.favorites'));
+  const favoritesHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '4px' }), 'jes-tg-list');
 
-  const chatTitle = el('div', { fontSize: '12px', fontWeight: '600' }, t('together.room.chat'));
-  const chatMessagesHost = el('div', {
+  const chatTitle = createCardTitle(t('together.room.chat'));
+  const chatMessagesHost = addClass(el('div', {
     display: 'flex', flexDirection: 'column', gap: '3px', maxHeight: '180px', overflowY: 'auto',
     padding: '4px 6px', borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
-  });
+  }), 'jes-tg-messages');
   const chatInput = createTextInput({
     label: t('together.room.chat'),
     placeholder: t('together.room.chatPlaceholder'),
     maxLength: 500,
     onEnter: () => { void sendChat(); },
   });
-  const chatSendButton = createButton({ label: t('together.room.chatSend'), onClick: () => { void sendChat(); } });
-  const chatHint = el('div', { fontSize: '11px', opacity: TOKENS.muted, lineHeight: '1.45' }, '');
+  const chatSendButton = addClass(createButton({ label: t('together.room.chatSend'), onClick: () => { void sendChat(); } }), 'jes-tg-primary');
+  const chatHint = addClass(el('div', {}, ''), 'jes-tg-muted');
 
-  const sectionBlock = (...children) => el('div', {
-    display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px', borderRadius: '8px',
-    border: TOKENS.border, background: TOKENS.softer,
-  }, ...children);
+  const playbackHead = addClass(el('div', null, playbackTitle, playbackRoleText), 'jes-tg-card-head');
+  const lyricsBlock = addClass(el('div', null, lyricsTitle, lyricsSourceText, lyricsHost), 'jes-tg-lyrics-block');
+  const playbackDetails = addClass(el('details'), 'jes-tg-disclosure');
+  const playbackDetailsBody = el('div', { display: 'flex', flexDirection: 'column', gap: '10px' },
+    syncBox,
+    manualMatchSlot,
+    offsetSlider.root);
+  playbackDetails.append(el('summary', null, t('together.room.syncDetails')), playbackDetailsBody);
+  const playbackCard = createCard(playbackHead, nowSongText, progressRow, playbackControls, lyricsBlock, playbackDetails);
 
-  roomContent.append(
-    roomTopRow,
-    roomHeaderHost,
-    roomInfoHost,
-    membersTitle,
-    membersHost,
-    joinRequestsTitle,
-    joinRequestsHost,
-    roomSettingsHost,
-    sectionBlock(
-      playbackTitle, nowSongText, playbackRoleText, playbackControls, progressRow, syncBox,
-      manualMatchSlot, offsetSlider.root, lyricsTitle, lyricsSourceText, lyricsHost,
-    ),
-    sectionBlock(
-      queueTitle,
-      queueHint,
-      queueHost,
-      searchInput.root,
-      providerSelect.root,
-      searchButton,
-      searchResultsHost,
-      applyPlaylistHost,
-      makeButtonRow(importQueueButton),
-      queuePlaylistNameInput.root,
-      saveQueuePlaylistButton,
-    ),
-    sectionBlock(favoritesTitle, favoritesHost),
-    sectionBlock(
-      chatTitle,
-      chatMessagesHost,
-      el('div', { display: 'flex', alignItems: 'flex-end', gap: '6px', flexWrap: 'wrap' },
-        el('div', { flex: '1 1 220px', minWidth: '160px' }, chatInput.root),
-        chatSendButton),
-      chatHint,
-    ),
-  );
+  const queueHead = addClass(el('div', null, queueTitle, makeButtonRow(importQueueButton)), 'jes-tg-card-head');
+  const queueSearchRow = addClass(el('div', null, searchInput.root, providerSelect.root, searchButton), 'jes-tg-search-row');
+  const queueSaveRow = addClass(el('div', null, queuePlaylistNameInput.root, saveQueuePlaylistButton), 'jes-tg-inline-form');
+  const queueCard = createCard(queueHead, queueHint, queueHost, queueSearchRow, searchResultsHost, applyPlaylistHost, queueSaveRow);
+  const favoritesCard = createCard(favoritesTitle, favoritesHost);
+  const membersCard = createCard(membersTitle, membersHost, joinRequestsTitle, joinRequestsHost);
+  const chatComposer = addClass(el('div', { display: 'flex', alignItems: 'flex-end', gap: '8px', flexWrap: 'wrap' },
+    el('div', { flex: '1 1 220px', minWidth: '160px' }, chatInput.root),
+    chatSendButton), 'jes-tg-composer');
+  const chatCard = createCard(chatTitle, chatMessagesHost, chatComposer, chatHint);
+  const roomLeftCol = addClass(el('div', null, playbackCard, queueCard, favoritesCard), 'jes-tg-col');
+  const roomRightCol = addClass(el('div', null, membersCard, chatCard, roomSettingsHost), 'jes-tg-col');
+  const roomColumns = addClass(el('div', null, roomLeftCol, roomRightCol), 'jes-tg-room-columns');
+  roomContent.append(roomTopRow, roomHeaderHost, roomColumns);
   roomPane.append(roomEmpty, roomContent);
 
   let renderedRoomId = '';
@@ -2265,14 +2272,14 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       if (!entry || typeof entry !== 'object') return;
       const title = String(entry.title || entry.song?.title || '');
       const sub = [entry.artist || entry.song?.artist, entry.album || entry.song?.album].filter(Boolean).join(' · ');
-      manualMatchHost.append(el('div', {
+      manualMatchHost.append(addClass(el('div', {
         display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', padding: '4px 6px',
         borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
       },
       el('div', { display: 'flex', flexDirection: 'column', gap: '1px', flex: '1 1 auto', minWidth: '120px' },
         el('div', { fontSize: '12px' }, title),
         el('div', { fontSize: '11px', opacity: TOKENS.muted }, sub)),
-      createButton({ label: t('together.room.manualMatchChoose'), onClick: () => { void chooseManualMatch(entry, position); } })));
+      createButton({ label: t('together.room.manualMatchChoose'), onClick: () => { void chooseManualMatch(entry, position); } })), 'jes-tg-list-item'));
     });
   };
 
@@ -2420,7 +2427,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       if (!entry || typeof entry !== 'object') return;
       const title = String(entry.title || entry.song?.title || '');
       const sub = [entry.artist || entry.song?.artist, entry.album || entry.song?.album].filter(Boolean).join(' · ');
-      searchResultsHost.append(el('div', {
+      searchResultsHost.append(addClass(el('div', {
         display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', padding: '4px 6px',
         borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
       },
@@ -2428,7 +2435,8 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
         el('div', { fontSize: '12px' }, title),
         el('div', { fontSize: '11px', opacity: TOKENS.muted }, sub)),
       createButton({ label: t('together.room.queueAdd'), onClick: () => { void addSearchResult(entry, 'end', position); } }),
-      createButton({ label: t('together.room.queueNext'), onClick: () => { void addSearchResult(entry, 'next', position); } })));
+      createButton({ label: t('together.room.queueNext'), onClick: () => { void addSearchResult(entry, 'next', position); } })),
+      'jes-tg-list-item'));
     });
   };
 
@@ -2453,7 +2461,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       const song = item.song || {};
       const artist = String(song.artist || '');
       const addedBy = item.addedBy?.nickname || item.addedBy?.username || '';
-      queueHost.append(el('div', {
+      const queueRow = addClass(el('div', {
         display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', padding: '4px 6px',
         borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
       },
@@ -2461,11 +2469,12 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       el('div', { display: 'flex', flexDirection: 'column', gap: '1px', flex: '1 1 auto', minWidth: '120px' },
         el('div', { fontSize: '12px' }, String(song.title || '—')),
         el('div', { fontSize: '11px', opacity: TOKENS.muted }, [artist, addedBy ? t('together.room.queueAddedBy', { name: addedBy }) : ''].filter(Boolean).join(' · '))),
-      makeButtonRow(
+      addClass(makeButtonRow(
         createButton({ label: t('together.room.queuePlay'), disabled: !canPlay, onClick: () => { void playQueueItem(item.id); } }),
         createButton({ label: t('together.room.queueMoveUp'), disabled: !canQueue || index === 0, onClick: () => { void moveQueueItem(item.id, index - 1); } }),
         createButton({ label: t('together.room.queueMoveDown'), disabled: !canQueue || index === queue.length - 1, onClick: () => { void moveQueueItem(item.id, index + 1); } }),
-        createButton({ label: t('together.action.remove'), disabled: !canQueue, onClick: () => { void removeQueueItem(item.id); } }))));
+        createButton({ label: t('together.action.remove'), disabled: !canQueue, onClick: () => { void removeQueueItem(item.id); } })), 'jes-tg-row-actions')));
+      queueHost.append(queueRow);
     });
   };
 
@@ -2535,7 +2544,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       if (!item || typeof item !== 'object') return;
       const song = item.song || {};
       const addedBy = item.addedBy?.nickname || item.addedBy?.username || '';
-      favoritesHost.append(el('div', {
+      favoritesHost.append(addClass(el('div', {
         display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', padding: '4px 6px',
         borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
       },
@@ -2553,7 +2562,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
           toast(t('together.room.unfavorited'), 'success');
           await refresh();
         },
-      })));
+      })), 'jes-tg-list-item'));
     });
   };
 
@@ -2649,44 +2658,44 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     if (sig === roomHeaderSig) return;
     roomHeaderSig = sig;
     roomHeaderHost.replaceChildren();
-    const codeText = el('span', {
+    const codeText = addClass(el('span', {
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: '18px', fontWeight: '700', letterSpacing: '3px',
-    }, String(room.code || ''));
-    const copyCodeButton = createButton({
+    }, String(room.code || '')), 'jes-tg-room-code');
+    const copyCodeButton = addClass(createButton({
       label: t('together.room.copyCode'),
       onClick: async () => {
         const copied = await copyText(String(room.code || ''), copyCodeButton);
         toast(copied ? t('together.copied') : t('together.copyFailed'), copied ? 'success' : 'error');
       },
-    });
-    const copyInviteButton = createButton({
+    }), 'jes-tg-ghost');
+    const copyInviteButton = addClass(createButton({
       label: t('together.room.copyInvite'),
       onClick: async () => {
         if (!inviteLink) return;
         const copied = await copyText(inviteLink, copyInviteButton);
         toast(copied ? t('together.copied') : t('together.copyFailed'), copied ? 'success' : 'error');
       },
-    });
-    const titleRow = el('div', { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+    }), 'jes-tg-ghost');
+    const titleRow = addClass(el('div', { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' },
       room.themeColor ? el('span', {
         width: '12px', height: '12px', borderRadius: '50%', background: String(room.themeColor),
         border: TOKENS.border, display: 'inline-block', flex: '0 0 auto',
       }) : null,
-      el('span', { fontSize: '14px', fontWeight: '600' }, String(room.title || '')),
-      el('span', { fontSize: '11px', opacity: TOKENS.muted },
-        t('together.room.membersCount', { count: memberCount, max: Number(room.maxMembers) || 0 })));
+      addClass(el('span', {}, String(room.title || '')), 'jes-tg-room-title'),
+      addClass(el('span', {},
+        t('together.room.membersCount', { count: memberCount, max: Number(room.maxMembers) || 0 })), 'jes-tg-members-count')), 'jes-tg-room-title-row');
     const coverNode = createCoverNode(room.cover, 64, 64);
     const topRow = coverNode
-      ? el('div', { display: 'flex', alignItems: 'flex-start', gap: '8px', flexWrap: 'wrap' },
+      ? addClass(el('div', { display: 'flex', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap' },
         coverNode,
-        el('div', { display: 'flex', flexDirection: 'column', gap: '2px', flex: '1 1 160px', minWidth: '0' }, titleRow))
+        el('div', { display: 'flex', flexDirection: 'column', gap: '2px', flex: '1 1 160px', minWidth: '0' }, titleRow)), 'jes-tg-room-top')
       : titleRow;
-    const codeRow = el('div', { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
-      el('span', { fontSize: '11px', opacity: TOKENS.muted }, `${t('together.room.code')}:`),
+    const codeRow = addClass(el('div', { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+      addClass(el('span', {}, `${t('together.room.code')}:`), 'jes-tg-muted'),
       codeText,
       copyCodeButton,
-      copyInviteButton);
-    const inviteText = el('div', { fontSize: '11px', opacity: TOKENS.muted, wordBreak: 'break-all' }, inviteLink || '—');
+      copyInviteButton), 'jes-tg-code-row');
+    const inviteText = addClass(el('div', {}, inviteLink || '—'), 'jes-tg-invite-link');
     const canvas = el('canvas', {
       width: '140px', height: '140px', borderRadius: '8px', background: '#ffffff', display: 'block',
     });
@@ -2699,23 +2708,20 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
         qrShown = false;
       }
     }
-    const qrWrap = el('div', { display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' },
-      el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('together.room.qrHint')),
-      qrShown ? canvas : el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('together.room.qrFail')));
-    roomHeaderHost.append(
+    const qrWrap = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' },
+      addClass(el('div', {}, t('together.room.qrHint')), 'jes-tg-muted'),
+      qrShown ? canvas : addClass(el('div', {}, t('together.room.qrFail')), 'jes-tg-muted')), 'jes-tg-qr');
+    const infoCol = addClass(el('div', null,
       topRow,
-      room.announcement ? el('div', {
-        fontSize: '11px', lineHeight: '1.5', padding: '4px 6px', borderRadius: '8px', background: TOKENS.soft, border: TOKENS.border,
-      },
-      el('div', { fontWeight: '600', marginBottom: '1px' }, t('together.room.announcement')),
-      el('div', null, String(room.announcement))) : null,
+      room.announcement ? addClass(el('div', { lineHeight: '1.5' },
+        el('div', { fontWeight: '600', marginBottom: '2px' }, t('together.room.announcement')),
+        el('div', null, String(room.announcement))), 'jes-tg-announcement-block') : null,
       room.description
-        ? el('div', { fontSize: '11px', opacity: '0.85', lineHeight: '1.5' }, `${t('together.room.description')}: ${String(room.description)}`)
-        : null,
-      codeRow,
-      inviteText,
-      qrWrap,
-    );
+        ? addClass(el('div', {}, `${t('together.room.description')}: ${String(room.description)}`), 'jes-tg-description')
+        : null), 'jes-tg-room-info');
+    const joinCol = addClass(el('div', null, codeRow, inviteText, qrWrap), 'jes-tg-room-join');
+    const hero = addClass(createCard(infoCol, joinCol), 'jes-tg-room-hero');
+    roomHeaderHost.append(hero);
   };
 
   const renderMembers = () => {
@@ -2799,7 +2805,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
           },
         }));
       }
-      membersHost.append(el('div', {
+      membersHost.append(addClass(el('div', {
         display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', padding: '4px 6px',
         borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
       },
@@ -2813,7 +2819,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       ...badges.map((badge) => el('span', {
         fontSize: '10px', padding: '1px 5px', borderRadius: '999px', border: TOKENS.border, opacity: '0.9',
       }, badge)),
-      actions.length ? el('div', { display: 'flex', gap: '4px', flexWrap: 'wrap', marginLeft: 'auto' }, ...actions) : null));
+      actions.length ? addClass(el('div', { display: 'flex', gap: '4px', flexWrap: 'wrap', marginLeft: 'auto' }, ...actions), 'jes-tg-row-actions') : null), 'jes-tg-list-item'));
     });
   };
 
@@ -2842,7 +2848,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
         toast(t(accept ? 'together.room.approved' : 'together.room.rejected', { name }), 'success');
         await refresh();
       };
-      joinRequestsHost.append(el('div', {
+      joinRequestsHost.append(addClass(el('div', {
         display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', padding: '4px 6px',
         borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
       },
@@ -2851,7 +2857,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
         el('div', { fontSize: '12px' }, name),
         el('div', { fontSize: '11px', opacity: TOKENS.muted }, String(request.message || t('together.room.noMessage')))),
       createButton({ label: t('together.room.approve'), onClick: () => { void respond(true); } }),
-      createButton({ label: t('together.room.reject'), onClick: () => { void respond(false); } })));
+      createButton({ label: t('together.room.reject'), onClick: () => { void respond(false); } })), 'jes-tg-list-item'));
     });
   };
 
@@ -3015,22 +3021,26 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
         await refresh();
       },
     });
-    const root = el('div', { display: 'flex', flexDirection: 'column', gap: '6px' },
+    addClass(saveButton, 'jes-tg-primary');
+    const settingsFields = addClass(el('div', null,
       titleInput.root,
-      publicSwitch.root,
       maxInput.root,
-      playbackSwitch.root,
-      queueSwitch.root,
       passwordInput.root,
-      clearPasswordSwitch.root,
-      friendsSwitch.root,
-      approvalSwitch.root,
-      announcementField,
       descriptionInput.root,
       themeInput.root,
-      slowSelect.root,
-      makeButtonRow(coverButton, removeCoverButton, coverInput),
-      makeButtonRow(saveButton));
+      slowSelect.root), 'jes-tg-form-grid');
+    const settingsSwitches = addClass(el('div', null,
+      publicSwitch.root,
+      playbackSwitch.root,
+      queueSwitch.root,
+      clearPasswordSwitch.root,
+      friendsSwitch.root,
+      approvalSwitch.root), 'jes-tg-switch-grid');
+    const settingsExtras = addClass(el('div', null,
+      announcementField,
+      makeButtonRow(coverButton, removeCoverButton, coverInput)), 'jes-tg-form-stack', 'jes-tg-span-all');
+    const settingsActions = addClass(makeButtonRow(saveButton), 'jes-tg-form-actions');
+    const root = addClass(el('div', null, settingsFields, settingsSwitches, settingsExtras, settingsActions), 'jes-tg-room-settings-form');
     return {
       root,
       sync(room) {
@@ -3078,8 +3088,9 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       roomSettingsHost.replaceChildren();
       roomSettingsForm = buildRoomSettingsForm();
       const disclosure = createDisclosure(t('together.room.settings'));
+      addClass(disclosure.root, 'jes-tg-disclosure');
       disclosure.body.append(
-        el('div', { fontSize: '11px', opacity: TOKENS.muted, lineHeight: '1.45' }, t('together.room.settingsHint')),
+        addClass(el('div', {}, t('together.room.settingsHint')), 'jes-tg-muted'),
         roomSettingsForm.root);
       roomSettingsHost.append(disclosure.root);
     }
@@ -3203,20 +3214,17 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     maxLength: 20,
     onEnter: () => { void addFriend(); },
   });
-  const addFriendButton = createButton({ label: t('together.friends.addButton'), onClick: () => { void addFriend(); } });
-  const friendsListTitle = el('div', { fontSize: '12px', fontWeight: '600' }, t('together.friends.title'));
-  const friendsHost = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
-  const friendRequestsHost = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
-  const blocksTitle = el('div', { fontSize: '12px', fontWeight: '600' }, t('together.friends.blocks'));
-  const blocksHost = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
+  const addFriendButton = addClass(createButton({ label: t('together.friends.addButton'), onClick: () => { void addFriend(); } }), 'jes-tg-primary');
+  const friendsListTitle = createCardTitle(t('together.friends.title'));
+  const friendsHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '4px' }), 'jes-tg-list');
+  const friendRequestsHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '4px' }), 'jes-tg-list');
+  const blocksTitle = createCardTitle(t('together.friends.blocks'));
+  const blocksHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '4px' }), 'jes-tg-list');
+  const friendAddRow = addClass(el('div', null, friendUsernameInput.root, addFriendButton), 'jes-tg-create-playlist');
   friendsPane.append(
-    friendUsernameInput.root,
-    makeButtonRow(addFriendButton),
-    friendRequestsHost,
-    friendsListTitle,
-    friendsHost,
-    blocksTitle,
-    blocksHost,
+    createCard(friendAddRow),
+    createCard(friendRequestsHost, friendsListTitle, friendsHost),
+    createCard(blocksTitle, blocksHost),
   );
 
   const addFriend = async () => {
@@ -3255,10 +3263,10 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
 
     friendRequestsHost.replaceChildren();
     if (incoming.length || outgoing.length) {
-      friendRequestsHost.append(el('div', { fontSize: '12px', fontWeight: '600' }, t('together.friends.requests')));
+      friendRequestsHost.append(createCardTitle(t('together.friends.requests')));
     }
     if (incoming.length) {
-      friendRequestsHost.append(el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('together.friends.incoming')));
+      friendRequestsHost.append(addClass(el('div', {}, t('together.friends.incoming')), 'jes-tg-muted'));
       incoming.forEach((request) => {
         if (!request || typeof request !== 'object') return;
         const requestUser = request.user && typeof request.user === 'object' ? request.user : {};
@@ -3273,34 +3281,34 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
           toast(t(accept ? 'together.friends.accepted' : 'together.friends.rejected', { name }), 'success');
           await refresh();
         };
-        friendRequestsHost.append(el('div', {
+        friendRequestsHost.append(addClass(el('div', {
           display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', padding: '4px 6px',
           borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
         },
         createAvatarNode({ avatar: requestUser.avatar || request.avatar, name, size: 20 }),
         el('span', { fontSize: '12px', flex: '1 1 auto' }, name),
         createButton({ label: t('together.friends.accept'), onClick: () => { void respond(true); } }),
-        createButton({ label: t('together.friends.reject'), onClick: () => { void respond(false); } })));
+        createButton({ label: t('together.friends.reject'), onClick: () => { void respond(false); } })), 'jes-tg-list-item'));
       });
     }
     if (outgoing.length) {
-      friendRequestsHost.append(el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('together.friends.outgoing')));
+      friendRequestsHost.append(addClass(el('div', {}, t('together.friends.outgoing')), 'jes-tg-muted'));
       outgoing.forEach((request) => {
         const target = request?.user && typeof request.user === 'object' ? request.user : (request || {});
         const name = String(target.nickname || target.username || request?.toNickname || request?.toUserId || request?.id || '');
-        friendRequestsHost.append(el('div', {
+        friendRequestsHost.append(addClass(el('div', {
           display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', padding: '4px 6px',
           borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
         },
         createAvatarNode({ avatar: target.avatar, name, size: 20 }),
         el('span', { fontSize: '12px', flex: '1 1 auto' }, name),
-        el('span', { fontSize: '11px', opacity: TOKENS.muted }, t('together.friends.pending'))));
+        el('span', { fontSize: '11px', opacity: TOKENS.muted }, t('together.friends.pending'))), 'jes-tg-list-item'));
       });
     }
 
     friendsHost.replaceChildren();
     if (!friends.length) {
-      friendsHost.append(el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('together.friends.empty')));
+      friendsHost.append(addClass(el('div', {}, t('together.friends.empty')), 'jes-tg-empty'));
     }
     friends.forEach((friend) => {
       if (!friend || typeof friend !== 'object') return;
@@ -3349,7 +3357,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
           await refresh();
         },
       });
-      friendsHost.append(el('div', {
+      friendsHost.append(addClass(el('div', {
         display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', padding: '4px 6px',
         borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
       },
@@ -3360,19 +3368,19 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       }),
       el('span', { fontSize: '12px', flex: '1 1 auto' }, name),
       el('span', { fontSize: '10px', opacity: TOKENS.muted }, friend.online ? t('together.friends.online') : t('together.friends.offline')),
-      makeButtonRow(inviteButton, blockButton, removeButton)));
+      addClass(makeButtonRow(inviteButton, blockButton, removeButton), 'jes-tg-row-actions')), 'jes-tg-list-item'));
     });
 
     blocksHost.replaceChildren();
     if (!blocks.length) {
-      blocksHost.append(el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('together.friends.blocksEmpty')));
+      blocksHost.append(addClass(el('div', {}, t('together.friends.blocksEmpty')), 'jes-tg-empty'));
     }
     blocks.forEach((block) => {
       const entry = block && typeof block === 'object' ? block : { id: String(block) };
       const userId = String(entry.id || entry.userId || block);
       const name = String(entry.nickname || entry.username || resolveUserDisplayName(userId) || userId);
       const avatar = entry.avatar || findRoomMember(userId)?.avatar || '';
-      blocksHost.append(el('div', {
+      blocksHost.append(addClass(el('div', {
         display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', padding: '4px 6px',
         borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
       },
@@ -3389,33 +3397,31 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
           toast(t('together.friends.unblocked', { name }), 'success');
           await refresh();
         },
-      })));
+      })), 'jes-tg-list-item'));
     });
   };
 
   // ---------------------------------------------------------------- 私信
   const dmPane = panes.get('dm');
-  const dmConversationsHost = el('div', { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '150px', flex: '0 1 190px' });
-  const dmHeader = el('div', { fontSize: '12px', fontWeight: '600' }, t('together.dm.history'));
-  const dmMessagesHost = el('div', {
+  const dmConversationsHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '150px', flex: '0 1 190px' }), 'jes-tg-list');
+  const dmHeader = createCardTitle(t('together.dm.history'));
+  const dmMessagesHost = addClass(el('div', {
     display: 'flex', flexDirection: 'column', gap: '3px', maxHeight: '220px', overflowY: 'auto',
     padding: '4px 6px', borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
-  });
+  }), 'jes-tg-messages');
   const dmInput = createTextInput({
     label: t('together.dm.message'),
     placeholder: t('together.dm.placeholder'),
     maxLength: 500,
     onEnter: () => { void sendDm(); },
   });
-  const dmSendButton = createButton({ label: t('together.dm.send'), onClick: () => { void sendDm(); } });
-  dmPane.append(el('div', { display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'flex-start' },
-    dmConversationsHost,
-    el('div', { display: 'flex', flexDirection: 'column', gap: '6px', flex: '1 1 240px', minWidth: '220px' },
-      dmHeader,
-      dmMessagesHost,
-      el('div', { display: 'flex', alignItems: 'flex-end', gap: '6px', flexWrap: 'wrap' },
-        el('div', { flex: '1 1 180px', minWidth: '140px' }, dmInput.root),
-        dmSendButton))));
+  const dmSendButton = addClass(createButton({ label: t('together.dm.send'), onClick: () => { void sendDm(); } }), 'jes-tg-primary');
+  const dmComposer = addClass(el('div', null,
+    el('div', { flex: '1 1 180px', minWidth: '140px' }, dmInput.root),
+    dmSendButton), 'jes-tg-composer');
+  const dmSidebarCard = addClass(el('section', null, dmConversationsHost), 'jes-tg-card', 'jes-tg-dm-sidebar');
+  const dmMainCard = addClass(el('section', null, dmHeader, dmMessagesHost, dmComposer), 'jes-tg-card', 'jes-tg-dm-main');
+  dmPane.append(addClass(el('div', null, dmSidebarCard, dmMainCard), 'jes-tg-dm-layout'));
 
   let dmTargetId = '';
   let dmMessages = [];
@@ -3471,10 +3477,9 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       const avatar = friend.avatar || member?.avatar || '';
       const online = Boolean(friend.online || member?.online);
       const unread = info.byUser ? Number(info.byUser[friend.id] || 0) : 0;
-      const item = el('button', {
+      const item = addClass(el('button', {
         fontFamily: TOKENS.font, fontSize: '12px', lineHeight: '1.45', padding: '5px 8px', borderRadius: '8px',
-        border: friend.id === dmTargetId ? `1px solid ${TOKENS.accent}` : TOKENS.border,
-        background: friend.id === dmTargetId ? TOKENS.soft : 'transparent', color: 'inherit',
+        border: TOKENS.border, background: 'transparent', color: 'inherit',
         cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', textAlign: 'left', width: '100%',
       },
       createAvatarNode({ avatar, name, size: 20 }),
@@ -3485,7 +3490,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       el('span', { flex: '1 1 auto' }, name),
       unread > 0 ? el('span', {
         fontSize: '10px', fontWeight: '600', padding: '0 5px', borderRadius: '999px', background: TOKENS.accent, color: '#ffffff',
-      }, String(unread)) : null);
+      }, String(unread)) : null), 'jes-tg-conversation-item', friend.id === dmTargetId ? 'is-active' : '');
       item.type = 'button';
       item.addEventListener('click', () => { void selectDmTarget(friend.id); });
       dmConversationsHost.append(item);
@@ -3618,21 +3623,21 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
 
   // ---------------------------------------------------------------- 歌单
   const playlistsPane = panes.get('playlists');
-  const playlistsRefreshButton = createButton({ label: t('together.action.refresh'), onClick: () => { void refreshPlaylists(true); } });
+  const playlistsRefreshButton = addClass(createButton({ label: t('together.action.refresh'), onClick: () => { void refreshPlaylists(true); } }), 'jes-tg-ghost');
   const playlistNameInput = createTextInput({
     label: t('together.playlists.name'),
     description: t('together.playlists.fromRoomHint'),
     placeholder: t('together.playlists.namePlaceholder'),
     maxLength: 60,
   });
-  const createPlaylistButton = createButton({ label: t('together.playlists.create'), onClick: () => { void createPlaylist(); } });
-  const playlistsHost = el('div', { display: 'flex', flexDirection: 'column', gap: '6px' });
+  const createPlaylistButton = addClass(createButton({ label: t('together.playlists.create'), onClick: () => { void createPlaylist(); } }), 'jes-tg-primary');
+  const playlistsHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '6px' }), 'jes-tg-list');
+  const playlistsHeader = addClass(el('div', { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+    createCardTitle(t('together.playlists.title')),
+    playlistsRefreshButton), 'jes-tg-card-head');
+  const playlistCreateRow = addClass(el('div', null, playlistNameInput.root, createPlaylistButton), 'jes-tg-create-playlist');
   playlistsPane.append(
-    el('div', { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
-      el('div', { fontSize: '12px', fontWeight: '600' }, t('together.playlists.title')),
-      playlistsRefreshButton),
-    playlistNameInput.root,
-    makeButtonRow(createPlaylistButton),
+    addClass(el('section', null, playlistsHeader, playlistCreateRow), 'jes-tg-card'),
     playlistsHost,
   );
 
@@ -3764,16 +3769,17 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
         },
       });
       const renameDisclosure = createDisclosure(t('together.playlists.rename'));
+      addClass(renameDisclosure.root, 'jes-tg-disclosure');
       renameDisclosure.body.append(renameInput.root, makeButtonRow(renameButton));
       const songTitles = songs.slice(0, 5).map((song) => String(song?.title || '')).filter(Boolean).join(' / ');
-      playlistsHost.append(el('div', {
+      playlistsHost.append(addClass(el('div', {
         display: 'flex', flexDirection: 'column', gap: '4px', padding: '6px 8px',
         borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
       },
       el('div', { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
-        el('span', { fontSize: '12px', fontWeight: '600' }, name),
-        el('span', { fontSize: '11px', opacity: TOKENS.muted }, t('together.playlists.songsCount', { n: songs.length }))),
-      songTitles ? el('div', { fontSize: '11px', opacity: TOKENS.muted }, songTitles) : null,
+        addClass(el('span', {}, name), 'jes-tg-card-title'),
+        addClass(el('span', {}, t('together.playlists.songsCount', { n: songs.length })), 'jes-tg-muted')),
+      songTitles ? addClass(el('div', {}, songTitles), 'jes-tg-muted') : null,
       makeButtonRow(
         createButton({
           label: t('together.playlists.applyToRoom'),
@@ -3783,20 +3789,18 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
         copyButton,
         exportButton,
         deleteButton),
-      renameDisclosure.root));
+      renameDisclosure.root), 'jes-tg-list-item', 'jes-tg-playlist-item'));
     });
   };
 
   // ---------------------------------------------------------------- 历史
   const historyPane = panes.get('history');
-  const historyRefreshButton = createButton({ label: t('together.action.refresh'), onClick: () => { void refreshHistory(true); } });
-  const historyHost = el('div', { display: 'flex', flexDirection: 'column', gap: '8px' });
-  historyPane.append(
-    el('div', { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
-      el('div', { fontSize: '12px', fontWeight: '600' }, t('together.history.title')),
-      historyRefreshButton),
-    historyHost,
-  );
+  const historyRefreshButton = addClass(createButton({ label: t('together.action.refresh'), onClick: () => { void refreshHistory(true); } }), 'jes-tg-ghost');
+  const historyHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '6px' }), 'jes-tg-list');
+  const historyHeader = addClass(el('div', { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+    createCardTitle(t('together.history.title')),
+    historyRefreshButton), 'jes-tg-card-head');
+  historyPane.append(addClass(el('section', null, historyHeader, historyHost), 'jes-tg-card'));
 
   let historyRenderSig = '';
   const refreshHistory = async (force = false) => {
@@ -3827,11 +3831,11 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     historyRenderSig = sig;
     historyHost.replaceChildren();
     if (historyState.error) {
-      historyHost.append(el('div', { fontSize: '11px', opacity: TOKENS.muted }, historyState.error));
+      historyHost.append(addClass(el('div', {}, historyState.error), 'jes-tg-empty'));
     }
-    historyHost.append(el('div', { fontSize: '12px', fontWeight: '600' }, t('together.history.rooms')));
+    historyHost.append(addClass(el('div', {}, t('together.history.rooms')), 'jes-tg-card-title'));
     if (!rooms.length) {
-      historyHost.append(el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('together.history.roomsEmpty')));
+      historyHost.append(addClass(el('div', {}, t('together.history.roomsEmpty')), 'jes-tg-empty'));
     }
     rooms.forEach((entry) => {
       if (!entry || typeof entry !== 'object') return;
@@ -3842,7 +3846,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
         entry.code ? `${t('together.room.code')}: ${entry.code}` : '',
         closed ? t('together.history.closed') : '',
       ].filter(Boolean).join(' · ');
-      historyHost.append(el('div', {
+      historyHost.append(addClass(el('div', {
         display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', padding: '4px 6px',
         borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
       },
@@ -3853,37 +3857,35 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
         label: t('together.history.rejoin'),
         disabled: closed || !entry.code,
         onClick: () => { void joinRoom({ code: String(entry.code || ''), password: '', message: '' }); },
-      })));
+      })), 'jes-tg-list-item'));
     });
 
-    historyHost.append(el('div', { fontSize: '12px', fontWeight: '600' }, t('together.history.sessions')));
+    historyHost.append(addClass(el('div', {}, t('together.history.sessions')), 'jes-tg-subtitle-heading'));
     if (!historyState.sessions.length) {
-      historyHost.append(el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('together.history.sessionsEmpty')));
+      historyHost.append(addClass(el('div', {}, t('together.history.sessionsEmpty')), 'jes-tg-empty'));
     }
     historyState.sessions.forEach((session) => {
       if (!session || typeof session !== 'object') return;
-      historyHost.append(el('div', {
-        fontSize: '11px', opacity: '0.85', padding: '3px 6px', borderRadius: '8px', border: TOKENS.border,
-      }, `${String(session.roomTitle || session.roomId || '')} · ${t('together.history.joinedAt')} ${formatDateTime(session.joinedAt)}${session.leftAt ? ` · ${t('together.history.leftAt')} ${formatDateTime(session.leftAt)}` : ''}`));
+      historyHost.append(addClass(el('div', {},
+        `${String(session.roomTitle || session.roomId || '')} · ${t('together.history.joinedAt')} ${formatDateTime(session.joinedAt)}${session.leftAt ? ` · ${t('together.history.leftAt')} ${formatDateTime(session.leftAt)}` : ''}`), 'jes-tg-history-item'));
     });
 
-    historyHost.append(el('div', { fontSize: '12px', fontWeight: '600' }, t('together.history.played')));
+    historyHost.append(addClass(el('div', {}, t('together.history.played')), 'jes-tg-subtitle-heading'));
     if (!historyState.played.length) {
-      historyHost.append(el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('together.history.playedEmpty')));
+      historyHost.append(addClass(el('div', {}, t('together.history.playedEmpty')), 'jes-tg-empty'));
     }
     historyState.played.forEach((entry) => {
       if (!entry || typeof entry !== 'object') return;
       const song = entry.song || {};
       const by = entry.playedBy?.nickname || entry.playedBy?.username || '';
-      historyHost.append(el('div', {
-        fontSize: '11px', opacity: '0.85', padding: '3px 6px', borderRadius: '8px', border: TOKENS.border,
-      }, `${String(song.title || '')}${song.artist ? ` - ${song.artist}` : ''} · ${String(entry.roomTitle || '')}${by ? ` · ${t('together.history.playedBy')} ${by}` : ''} · ${formatDateTime(entry.playedAt)}`));
+      historyHost.append(addClass(el('div', {},
+        `${String(song.title || '')}${song.artist ? ` - ${song.artist}` : ''} · ${String(entry.roomTitle || '')}${by ? ` · ${t('together.history.playedBy')} ${by}` : ''} · ${formatDateTime(entry.playedAt)}`), 'jes-tg-history-item'));
     });
   };
 
   // ---------------------------------------------------------------- 通知
   const notificationsPane = panes.get('notifications');
-  const notificationsClearButton = createButton({
+  const notificationsClearButton = addClass(createButton({
     label: t('together.notifications.clear'),
     onClick: () => {
       notifications = [];
@@ -3892,14 +3894,12 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       renderTabBadges();
       toast(t('together.notifications.cleared'), 'success');
     },
-  });
-  const notificationsHost = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
-  notificationsPane.append(
-    el('div', { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
-      el('div', { fontSize: '12px', fontWeight: '600' }, t('together.tab.notifications')),
-      notificationsClearButton),
-    notificationsHost,
-  );
+  }), 'jes-tg-ghost');
+  const notificationsHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '4px' }), 'jes-tg-list');
+  const notificationsHeader = addClass(el('div', { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+    createCardTitle(t('together.tab.notifications')),
+    notificationsClearButton), 'jes-tg-card-head');
+  notificationsPane.append(addClass(el('section', null, notificationsHeader, notificationsHost), 'jes-tg-card'));
 
   let notificationsSig = '';
   const seenNotificationKeys = new Set();
@@ -3941,17 +3941,16 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     notificationsSig = sig;
     notificationsHost.replaceChildren();
     if (!notifications.length) {
-      notificationsHost.append(el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('together.notifications.empty')));
+      notificationsHost.append(addClass(el('div', {}, t('together.notifications.empty')), 'jes-tg-empty'));
       return;
     }
     notifications.forEach((item) => {
-      notificationsHost.append(el('div', {
+      notificationsHost.append(addClass(el('div', {
         display: 'flex', flexDirection: 'column', gap: '1px', padding: '4px 6px',
         borderRadius: '8px', border: TOKENS.border, background: TOKENS.soft,
       },
-      el('div', { fontSize: '10px', opacity: TOKENS.muted },
-        [formatTime(item.at), item.kind ? notifyKindLabel(item.kind) : ''].filter(Boolean).join(' · ')),
-      el('div', { fontSize: '12px', lineHeight: '1.45' }, item.text)));
+      addClass(el('div', {}, [formatTime(item.at), item.kind ? notifyKindLabel(item.kind) : ''].filter(Boolean).join(' · ')), 'jes-tg-muted'),
+      el('div', { fontSize: '12px', lineHeight: '1.45' }, item.text)), 'jes-tg-list-item'));
     });
   };
 
@@ -3992,7 +3991,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
 
   // ---------------------------------------------------------------- 诊断
   const diagnosticsPane = panes.get('diagnostics');
-  const diagnosticsHost = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
+  const diagnosticsHost = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '4px' }), 'jes-tg-list');
   let diagnosticsSig = '';
   const buildDiagnosticsPayload = () => {
     const diag = readDiagnostics();
@@ -4040,20 +4039,18 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       lastError: status?.lastError || '',
     };
   };
-  const copyDiagnosticsButton = createButton({
+  const copyDiagnosticsButton = addClass(createButton({
     label: t('together.diagnostics.copy'),
     onClick: async () => {
       const text = JSON.stringify(buildDiagnosticsPayload(), null, 2);
       const copied = await copyText(text, copyDiagnosticsButton);
       toast(copied ? t('together.diagnostics.copied') : t('together.diagnostics.copyFailed'), copied ? 'success' : 'error');
     },
-  });
-  diagnosticsPane.append(
-    el('div', { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
-      el('div', { fontSize: '12px', fontWeight: '600' }, t('together.tab.diagnostics')),
-      copyDiagnosticsButton),
-    diagnosticsHost,
-  );
+  }), 'jes-tg-primary');
+  const diagnosticsHeader = addClass(el('div', { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+    createCardTitle(t('together.tab.diagnostics')),
+    copyDiagnosticsButton), 'jes-tg-card-head');
+  diagnosticsPane.append(addClass(el('section', null, diagnosticsHeader, diagnosticsHost), 'jes-tg-card'));
 
   const renderDiagnostics = () => {
     if (!diagnosticsHost) return;
@@ -4102,12 +4099,12 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       [t('together.diagnostics.lastError'), payload.lastError || none],
     ];
     rows.forEach(([label, value]) => {
-      diagnosticsHost.append(el('div', {
+      diagnosticsHost.append(addClass(el('div', {
         display: 'flex', gap: '8px', alignItems: 'flex-start', fontSize: '11px', lineHeight: '1.5',
         padding: '3px 6px', borderRadius: '8px', border: TOKENS.border,
       },
       el('span', { opacity: TOKENS.muted, flex: '0 0 110px' }, label),
-      el('span', { wordBreak: 'break-all', flex: '1 1 auto' }, value)));
+      el('span', { wordBreak: 'break-all', flex: '1 1 auto' }, value)), 'jes-tg-diag-row'));
     });
   };
 
@@ -4263,8 +4260,15 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     renderActiveTab();
   }
 
+  const brandBlock = addClass(el('div', null,
+    addClass(el('h2', { margin: '0' }, t('together.title')), 'jes-tg-title'),
+    addClass(el('p', { margin: '0' }, t('together.subtitle')), 'jes-tg-subtitle')), 'jes-tg-brand');
+  const header = addClass(el('header', null, brandBlock, connectionRow), 'jes-tg-header');
+  root.append(header);
+
   mainPane.append(profileHeader, announcementBanner, tabNav, ...TABS.map((id) => panes.get(id)));
-  body.append(loadingText, connectionRow, consentPane, authPane, mainPane);
+  body.append(loadingText, consentPane, authPane, mainPane);
+  root.append(body);
 
   hydrateNotificationsFromBridge();
 
@@ -4294,6 +4298,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
           cleanup();
         } catch { /* 卸载失败不该影响模组停用 */ }
       });
+      try { styleNode.remove(); } catch { /* 样式节点跟随根节点一起移除 */ }
       root.remove();
     },
   };
