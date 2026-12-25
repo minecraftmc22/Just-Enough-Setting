@@ -13,6 +13,7 @@
 //   lib/clock.mjs       歌词行号与「精确排期到行时间戳 / 词时间戳」
 //   lib/media-session.mjs 系统媒体接管层
 //   ui/panel.mjs        设置面板；ui/fragment-list.mjs 单个目标栏的拖拽编辑器
+//   lib/together-bridge.mjs 一起听（Listen Together）渲染桥；lib/together-match.mjs 跨平台歌曲匹配
 
 // ------------------------------------------------------------- 模块版本戳
 //
@@ -36,6 +37,7 @@ const { createPanelMount } = await import(`./ui/panel.mjs${VERSION}`);
 const { createDiagnosticsStageMount } = await import(`./ui/diagnostics.mjs${VERSION}`);
 const { copyText } = await import(`./ui/dom.mjs${VERSION}`);
 const { createRemoteBridge } = await import(`./lib/remote-bridge.mjs${VERSION}`);
+const { getTogetherBridge, disposeTogetherBridge } = await import(`./lib/together-bridge.mjs${VERSION}`);
 
 /** 探针 / HUD 那个 stage 层的本地 id。 */
 const STAGE_ID = 'diagnostics';
@@ -55,6 +57,7 @@ export default function activate(folium) {
   let controller = null;
   let panelMount = null;
   let remoteBridge = null;
+  let togetherBridge = null;
   // 手机端「主题跟随」：主题色的权威来源是宿主的全局 theme.changed 事件（Folium 契约），
   // 它不依赖 JES 面板是否开着——用户配对后关掉 JES 页面，CSS 变量那套就读不到了。
   // 事件缓存优先；没有事件（老宿主 / 还没换过主题）时回退到模组挂载容器的 --folium-* CSS 变量。
@@ -307,10 +310,20 @@ export default function activate(folium) {
     }
   })();
 
+  // 一起听渲染桥：与面板共用同一个模块级单例；监听 together.event、读播放状态并做同步。
+  // 老宿主没有 rpc.on / omni 时桥内部自己降级，这里只保证创建失败不拖垮整个模组。
+  try {
+    togetherBridge = getTogetherBridge({ folium, log: folium.log });
+    togetherBridge?.start?.();
+  } catch (error) {
+    folium.log.warn('[together] could not start the together bridge', error);
+  }
+
   controller.start();
 
   return () => {
     try { activeOff?.(); } catch { /* noop */ }
+    try { disposeTogetherBridge(); } catch { /* noop */ }
     remoteBridge?.dispose();
     controller.dispose();
   };

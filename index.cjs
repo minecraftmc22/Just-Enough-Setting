@@ -309,6 +309,173 @@ module.exports = function activate(api) {
     return { ok: true, ...links };
   });
 
+  // 渲染侧把一起听的搜索 / 公开房间列表 / 错误等帧经这里交给手机遥控服务器缓存并广播。
+  // J 的 remote/server.cjs 提供 ingestTogether({ kind, payload })；没有时退回 ingest(kind, payload)。
+  api.rpc.handle('remote.together', (arg) => {
+    if (!remote) return { ok: false, error: 'unavailable' };
+    const frame = arg && typeof arg === 'object' ? arg : {};
+    const kind = typeof frame.kind === 'string' ? frame.kind : '';
+    if (!kind.startsWith('together.')) return { ok: false, error: 'invalid-arguments' };
+    try {
+      if (typeof remote.ingestTogether === 'function') remote.ingestTogether(frame);
+      else if (typeof remote.ingest === 'function') {
+        remote.ingest(kind, frame.payload && typeof frame.payload === 'object' ? frame.payload : {});
+      }
+      return { ok: true };
+    } catch (error) {
+      log?.warn?.('[together] could not forward remote.together frame', error);
+      return { ok: false, error: 'internal' };
+    }
+  });
+
+  // ---------------------------------------------------------------- 一起听
+  //
+  // 与 Steam / 手机遥控独立的命名空间（together.*）。连接 Canopy-Server、
+  // 维护权威快照缓存；事件经 together.event 推给渲染侧，房间视图再经 onRemoteFrame
+  // 交给手机遥控服务器缓存/广播（remote.ingest 由 J 的工作流维护）。
+  const createTogetherUnavailableStatus = (reason) => ({
+    available: false,
+    reason: String(reason || 'unavailable'),
+    serverUrl: '',
+    defaultServerUrl: '',
+    loggedIn: false,
+    user: null,
+    friends: [],
+    friendRequests: { incoming: [], outgoing: [] },
+    blocks: [],
+    roomsHistory: [],
+    announcement: null,
+    unread: { dm: 0 },
+    room: null,
+    connection: { state: 'disconnected', reconnectCount: 0, lastConnectedAt: 0 },
+    settings: { autoRejoin: true, offsetSeconds: 0, soundEnabled: true },
+    lastError: String(reason || 'unavailable'),
+    rttMs: 0,
+  });
+
+  let together = null;
+  let togetherLoadFailure = '';
+  try {
+    // eslint-disable-next-line global-require, import/no-dynamic-require
+    const { createTogetherClient } = require(path.join(__dirname, 'together', 'client.cjs'));
+    // 兼容 Folium 1.5 的 api.storage.data 与现在的 api.storage（两者都可能没有权限）。
+    const rawStorage = api.storage ?? null;
+    let togetherStorage = null;
+    if (rawStorage && typeof rawStorage.get === 'function') togetherStorage = rawStorage;
+    else if (rawStorage && !rawStorage.get && rawStorage.data && typeof rawStorage.data.get === 'function') {
+      togetherStorage = rawStorage.data;
+    }
+    together = createTogetherClient({
+      api,
+      storage: togetherStorage,
+      log,
+      onEvent: (payload) => {
+        try {
+          if (typeof api.rpc.send === 'function') api.rpc.send('together.event', payload);
+        } catch (error) {
+          log?.warn?.('[together] could not send event to renderer', error);
+        }
+      },
+      onRemoteFrame: (kind, payload) => {
+        try {
+          remote?.ingest?.(kind, payload);
+        } catch (error) {
+          log?.warn?.('[together] could not relay a frame to the remote server', error);
+        }
+      },
+    });
+  } catch (error) {
+    togetherLoadFailure = error?.message || String(error);
+    log?.error?.('[together] the client could not be loaded', error);
+  }
+
+  // 手机遥控服务器若提供了 attachTogether（J 维护），把客户端交过去；没有就只走 onRemoteFrame。
+  if (together && remote && typeof remote.attachTogether === 'function') {
+    try {
+      remote.attachTogether(together);
+    } catch (error) {
+      log?.warn?.('[together] could not attach the client to the remote server', error);
+    }
+  }
+
+  const togetherReady = together ? together.ready : Promise.resolve();
+  const togetherCall = (method) => async (payload) => {
+    if (!together) return { ok: false, error: 'unavailable', message: togetherLoadFailure || 'unavailable' };
+    try {
+      await togetherReady;
+      return await together[method](payload);
+    } catch (error) {
+      log?.warn?.(`[together] ${method} failed`, error);
+      return { ok: false, error: 'internal', message: error?.message || String(error) };
+    }
+  };
+
+  api.rpc.handle('together.status', async () => {
+    if (!together) return createTogetherUnavailableStatus(togetherLoadFailure);
+    try {
+      await togetherReady;
+      return together.status();
+    } catch (error) {
+      log?.warn?.('[together] status failed', error);
+      return { ...createTogetherUnavailableStatus(error?.message || String(error)), available: true };
+    }
+  });
+  api.rpc.handle('together.setServer', togetherCall('setServer'));
+  api.rpc.handle('together.register', togetherCall('register'));
+  api.rpc.handle('together.login', togetherCall('login'));
+  api.rpc.handle('together.logout', togetherCall('logout'));
+  api.rpc.handle('together.updateProfile', togetherCall('updateProfile'));
+  api.rpc.handle('together.uploadAvatar', togetherCall('uploadAvatar'));
+  api.rpc.handle('together.clearAvatar', togetherCall('clearAvatar'));
+  api.rpc.handle('together.changePassword', togetherCall('changePassword'));
+  api.rpc.handle('together.friends.request', togetherCall('friendsRequest'));
+  api.rpc.handle('together.friends.respond', togetherCall('friendsRespond'));
+  api.rpc.handle('together.friends.remove', togetherCall('friendsRemove'));
+  api.rpc.handle('together.blocks.add', togetherCall('blocksAdd'));
+  api.rpc.handle('together.blocks.remove', togetherCall('blocksRemove'));
+  api.rpc.handle('together.rooms.public', togetherCall('roomsPublic'));
+  api.rpc.handle('together.rooms.history', togetherCall('roomsHistory'));
+  api.rpc.handle('together.rooms.create', togetherCall('roomsCreate'));
+  api.rpc.handle('together.rooms.join', togetherCall('roomsJoin'));
+  api.rpc.handle('together.rooms.leave', togetherCall('roomsLeave'));
+  api.rpc.handle('together.rooms.settings', togetherCall('roomsSettings'));
+  api.rpc.handle('together.rooms.transferHost', togetherCall('roomsTransferHost'));
+  api.rpc.handle('together.rooms.kick', togetherCall('roomsKick'));
+  api.rpc.handle('together.rooms.mute', togetherCall('roomsMute'));
+  api.rpc.handle('together.rooms.invite', togetherCall('roomsInvite'));
+  api.rpc.handle('together.rooms.respondJoin', togetherCall('roomsRespondJoin'));
+  api.rpc.handle('together.rooms.uploadCover', togetherCall('roomsUploadCover'));
+  api.rpc.handle('together.queue.add', togetherCall('queueAdd'));
+  api.rpc.handle('together.queue.remove', togetherCall('queueRemove'));
+  api.rpc.handle('together.queue.move', togetherCall('queueMove'));
+  api.rpc.handle('together.queue.play', togetherCall('queuePlay'));
+  api.rpc.handle('together.queue.replace', togetherCall('queueReplace'));
+  api.rpc.handle('together.queue.applyPlaylist', togetherCall('queueApplyPlaylist'));
+  api.rpc.handle('together.favorites.toggle', togetherCall('favoritesToggle'));
+  api.rpc.handle('together.lyrics.get', togetherCall('lyricsGet'));
+  api.rpc.handle('together.chat.send', togetherCall('chatSend'));
+  api.rpc.handle('together.dm.send', togetherCall('dmSend'));
+  api.rpc.handle('together.dm.history', togetherCall('dmHistory'));
+  api.rpc.handle('together.dm.read', togetherCall('dmRead'));
+  api.rpc.handle('together.playlists.list', togetherCall('playlistsList'));
+  api.rpc.handle('together.playlists.create', togetherCall('playlistsCreate'));
+  api.rpc.handle('together.playlists.update', togetherCall('playlistsUpdate'));
+  api.rpc.handle('together.playlists.delete', togetherCall('playlistsDelete'));
+  api.rpc.handle('together.history', togetherCall('history'));
+  // 用户协议：公开接口，客户端内部带兜底文案，永远 { ok: true }。
+  api.rpc.handle('together.agreement', togetherCall('agreement'));
+  // 政策同意记录：每台服务器一份（together.consent.v1），UI 拿它做「一起听」的功能门禁。
+  api.rpc.handle('together.consent.get', togetherCall('consentGet'));
+  api.rpc.handle('together.consent.accept', togetherCall('consentAccept'));
+  api.rpc.handle('together.consent.revoke', togetherCall('consentRevoke'));
+  api.rpc.handle('together.settings.autoRejoin', togetherCall('settingsAutoRejoin'));
+  api.rpc.handle('together.settings.offset', togetherCall('settingsOffset'));
+  api.rpc.handle('together.settings.sound', togetherCall('settingsSound'));
+  api.rpc.handle('together.playback.anchor', togetherCall('playbackAnchor'));
+  api.rpc.handle('together.playback.command', togetherCall('playbackCommand'));
+  api.rpc.handle('together.lyrics.push', togetherCall('lyricsPush'));
+  api.rpc.handle('together.execResult', togetherCall('execResult'));
+
   // 停用时把长连接关掉。`api.onDispose` 与 activate 返回的函数都会走到这里（宿主两条都认），
   // 所以用一次性开关兜住，别让 connector.dispose 跑第二遍。
   // （Folium 1.5 把这一步叫 `api.lifecycle.onDeactivate`，Folium 2 起没有这个名字了。）
@@ -320,6 +487,11 @@ module.exports = function activate(api) {
       connector?.dispose();
     } catch (error) {
       log?.warn?.('could not shut the Steam connector down', error);
+    }
+    try {
+      together?.dispose();
+    } catch (error) {
+      log?.warn?.('[together] could not shut the client down', error);
     }
     // 遥控服务器也一定要关：端口释放、所有 ws 连接踢掉。
     try {

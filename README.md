@@ -2,8 +2,8 @@
 
 <img src="assets/icon.png" alt="Just Enough Setting 图标" width="96">
 
-Folia 播放器的模组（mod id `just-enough-setting`）。它只做两件事：**把界面上那些文字交给你自己排**，
-**让手机当遥控器**。
+Folia 播放器的模组（mod id `just-enough-setting`）。它把界面上那些文字交给你自己排、让手机当遥控器，
+还能和朋友一起听。
 
 - **界面文字自己排**：Windows SMTC / 媒体浮窗的标题、歌手、专辑三行，浏览器标签页标题，还有 Steam
   好友列表里那句「正在玩」，全部由同一套**可拖拽的片段列表**拼出来 —— 歌曲名、歌手、专辑、歌词、译文、
@@ -18,6 +18,12 @@ Folia 播放器的模组（mod id `just-enough-setting`）。它只做两件事�
 - **Steam 状态**：主进程直连 Steam 网络，登录你自己的账号，把好友列表里的「正在玩」报成非 Steam 游戏，
   不需要 Folia 上架 Steam。账号开着手机令牌时，在手机 Steam App 里点一下「登录」就能过 Steam Guard，
   不用抄验证码。
+- **一起听（Listen Together）**：连接 [Canopy-Server](https://github.com/minecraftmc22/Canopy-Server)（自托管的
+  Node.js 服务端，只用内置模块；也可以在面板里改成你自己的服务器地址，默认是官方地址），登录 / 注册后在大厅
+  浏览公开房间，或用 6 位房间码、邀请链接 / 二维码加入。房间内同步播放进度与歌词，共享播放队列与收藏，支持
+  在线搜索点歌、聊天、好友与私信、个人歌单、收听与播放历史、站内通知和同步诊断；房主可设置密码、仅好友、
+  加入审批、慢速模式、成员播放 / 编辑队列权限、公告、封面、主题色等。手机 App
+  [`folia-remote`](https://github.com/minecraftmc22/folia-remote) 也能加入同一房间一起控制。
 - **不碰你的界面，除非你同意**：系统媒体三行与窗口标题是 Folia 自己的界面状态，模组默认一次都不碰，
   需要你在面板里明确同意之后才接管，随时可以撤销并还原。
 
@@ -27,8 +33,8 @@ Folia 播放器的模组（mod id `just-enough-setting`）。它只做两件事�
 
 ## 仓库结构
 
-**`main` 分支就是最新版本（1.8.4）的模组目录**：根目录下的 `mod.json`、`lib/`、`remote/`、`ui/`、`steam/`
-就是可安装的模组本体，整个目录（不含 `assets/` 与 `.steam-bundle/`）放进 Folia 的模组目录即可。
+**`main` 分支就是最新版本（1.9.0）的模组目录**：根目录下的 `mod.json`、`lib/`、`remote/`、`together/`、`ui/`、
+`steam/` 就是可安装的模组本体，整个目录（不含 `assets/` 与 `.steam-bundle/`）放进 Folia 的模组目录即可。
 
 **每个历史版本对应一个同名分支**（`v1.1.0` … `v1.8.0`），分支内容是该版本的完整快照、按当时原样保存，
 不再改动。同名 tag 指向同一提交。装哪个版本就切哪个分支。
@@ -60,7 +66,8 @@ Folia 播放器的模组（mod id `just-enough-setting`）。它只做两件事�
 | [`v1.8.1`](../../tree/v1.8.1) | 2026-12-08 | 设备表显示系统 / App 版本、可断开连接与备注；导入导出带版本元信息、成功提示改动项 |
 | [`v1.8.2`](../../tree/v1.8.2) | 2026-12-08 | 二维码改成**手机浏览器也能打开的落地页**（先拉起 App，没装则给下载 + 配对码），面板加「手机配套 APP 下载」；手机播放列表按 **500 首一批**继续加载 |
 | [`v1.8.3`](../../tree/v1.8.3) | 2026-12-09 | Steam 登录后收起源码框，改成「当前账号 + 退出登录 / 切换账号」；需要 Steam Guard 时可在手机 Steam App 里点「登录」确认，不用抄验证码 |
-| `main`（= 1.8.4） | 2026-12-10 | **修 `listen EACCES: permission denied 0.0.0.0:<端口>`**：Windows 把固定端口划进动态排除范围（或端口被占）时，遥控服务自动回退到系统分配端口，不再整个起不来；面板显示端口回退提示，端口说明同步更新 |
+| v1.8.4 | 2026-12-10 | **修 `listen EACCES: permission denied 0.0.0.0:<端口>`**：Windows 把固定端口划进动态排除范围（或端口被占）时，遥控服务自动回退到系统分配端口，不再整个起不来；面板显示端口回退提示，端口说明同步更新 |
+| `main`（= 1.9.0） | 2026-12-25 | 新增**一起听（Listen Together）**：连接 Canopy-Server（可自建、服务器地址可改），大厅 / 房间 / 队列 / 同步歌词 / 聊天 / 好友 / 私信 / 歌单 / 历史 / 通知 / 诊断；房主可管成员、设置权限与审批，手机 App 也能一起控制 |
 
 **关于 1.6.5 移除的「穿透 / 置顶」**：1.6.3 曾调用 Folia preload 暴露的 `window.electron.*`
 （`setMainWindowClickThroughEnabled` / `setMainWindowAlwaysOnTop` 及其 getter）。那是 Folia 自己界面用的

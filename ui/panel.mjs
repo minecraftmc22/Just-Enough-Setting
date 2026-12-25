@@ -29,8 +29,21 @@ const { createDiagnosticsView } = await import(`./diagnostics.mjs${VERSION}`);
 const { createSteamSection } = await import(`./steam-section.mjs${VERSION}`);
 const { createFragmentList } = await import(`./fragment-list.mjs${VERSION}`);
 const { createRemoteSection } = await import(`./remote-section.mjs${VERSION}`);
+const { createTogetherSection } = await import(`./together-section.mjs${VERSION}`);
 const { createDevicesSection } = await import(`./devices.mjs${VERSION}`);
 const { createSectionNav } = await import(`./section-nav.mjs${VERSION}`);
+
+// 「一起听」的渲染桥：并行开发或精简构建里可能还没有 lib/together-bridge.mjs，
+// 这时区块仍会挂出来（只显示状态与提示），不会拖垮整个设置面板。
+let getTogetherBridge = null;
+try {
+  const togetherBridgeModule = await import(`../lib/together-bridge.mjs${VERSION}`);
+  if (typeof togetherBridgeModule.getTogetherBridge === 'function') {
+    getTogetherBridge = togetherBridgeModule.getTogetherBridge;
+  }
+} catch (error) {
+  console.warn('[jes] together bridge module is unavailable', error);
+}
 
 const formatSeconds = (value) => `${value >= 0 ? '+' : ''}${Number(value).toFixed(2)} s`;
 
@@ -116,10 +129,24 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
   // 整页顶部挂「手机遥控」：开关、二维码、配对码、设备列表都在这里。
   // 它自己管生命周期（轮询状态、倒计时），dispose 时一并收掉。
   let remoteSection = null;
+  let togetherSection = null;
   if (variant === 'page') {
     remoteSection = createRemoteSection({ folium, t, toast });
     cleanups.push(() => remoteSection.dispose());
     contentHost.append(remoteSection.root);
+    // 「一起听」：登录、大厅、房间、好友、私信、歌单、历史、通知与诊断都在这一块里。
+    // 桥与 client.mjs 共享同一个单例（getTogetherBridge），不会重复订阅事件。
+    let togetherBridge = null;
+    if (getTogetherBridge) {
+      try {
+        togetherBridge = getTogetherBridge({ folium, log: folium.log });
+      } catch (error) {
+        console.warn('[jes] together bridge could not be created', error);
+      }
+    }
+    togetherSection = createTogetherSection({ folium, t, toast, bridge: togetherBridge });
+    cleanups.push(() => togetherSection.dispose());
+    contentHost.append(togetherSection.root);
   } else {
     // 设置面板里没有整页那块遥控区（开关、二维码在首页的 JES 页面），但「删掉一台手机」
     // 不该只有整页能做：在模组设置的第一屏挂一个只列设备的区块。
@@ -501,12 +528,21 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
   if (paged) {
     if (remoteSection) {
       const groups = [
+        ...(togetherSection
+          ? [{ id: 'together', label: t('category.together'), nodes: [togetherSection.root] }]
+          : []),
         { id: 'remote', label: t('category.remote'), nodes: [remoteSection.root] },
         { id: 'options', label: t('category.options'), nodes: [consentSection.root, switchesSection.root, syncSection.root] },
         { id: 'layout', label: t('category.layout'), nodes: [smtcSection.root, pageTitleSection.root, phoneSection.root] },
         { id: 'steam', label: t('category.steam'), nodes: [steamSection.root] },
         { id: 'more', label: t('category.more'), nodes: [presetSection.root, ioSection.root, diagnosticsSection.root] },
       ];
+
+      // 上次停留的栏可能在这次版本里被移除了（比如旧的分类改名）：退回「遥控」，没有就用第一栏。
+      const groupIds = groups.map((group) => group.id);
+      if (!groupIds.includes(lastPageCategory)) {
+        lastPageCategory = groupIds.includes('remote') ? 'remote' : groupIds[0];
+      }
 
       // 每栏一个 pane：append 会把节点从 contentHost 里搬过来（同一节点只会存在于一处）。
       const panes = new Map();

@@ -173,6 +173,232 @@ function createRemoteServer({
   /** 歌词分片累积：songId -> Map<chunkIndex, lines[]>。收齐后合成一条 state 广播。 */
   const lyricChunks = new Map();
 
+  // ---------------------------------------------------------------- 一起听（Together）中继
+  //
+  // 主进程的 together client 通过 onRemoteFrame/attachTogether 把房间变化送到这里
+  // （`ingest('together.*', payload)`）。这里的职责只到“缓存最新帧 + 广播给手机”：
+  // 房间权威状态在主进程，手机端协议见 docs/protocol.md 的
+  // "JES LAN remote protocol extensions (phone App)"。
+  /**
+   * 主进程的 together client 引用（attachTogether 设置）。C 目前主要靠 onRemoteFrame
+   * 主动推帧；如果 client 暴露了 getRemoteSnapshot()，新手机连上时也会顺手拉一份。
+   */
+  let togetherClient = null;
+  /** 以下 *_Snapshot 都是“最新一帧原样缓存”，新手机连上时按协议顺序补发。 */
+  let togetherRoomSnapshot = null;
+  let togetherQueueSnapshot = null;
+  let togetherFavoritesSnapshot = null;
+  let togetherPlaybackSnapshot = null;
+  let togetherChatHistorySnapshot = null;
+  let togetherPublicRoomsSnapshot = null;
+  /**
+   * 歌词分片缓存：songKey -> { chunked, chunkCount, chunks: Map<chunkIndex, lines[]>, bytes, at }。
+   * 主进程可以发整份 lines（没有 chunkIndex/chunkCount），也可以按 48KB 分片发；
+   * 两种都接受，新手机连上时只补发最近一首歌的缓存分片。
+   */
+  const togetherLyrics = new Map();
+  let togetherLyricsLatestSongKey = '';
+  const TOGETHER_LYRICS_MAX_CHUNKS = 20;
+  const TOGETHER_LYRICS_MAX_BYTES = 1024 * 1024;
+  const TOGETHER_LYRICS_MAX_SONGS = 4;
+  const TOGETHER_CHAT_HISTORY_LIMIT = 100;
+
+  /** 歌词分片缓存只留最近几首，避免长时间听歌把内存堆起来（Map 按插入序，删最旧的）。 */
+  const pruneTogetherLyrics = () => {
+    while (togetherLyrics.size > TOGETHER_LYRICS_MAX_SONGS) {
+      const oldestKey = togetherLyrics.keys().next().value;
+      if (oldestKey === undefined) break;
+      togetherLyrics.delete(oldestKey);
+      if (togetherLyricsLatestSongKey === oldestKey) togetherLyricsLatestSongKey = '';
+    }
+  };
+
+  /** 退出房间（active:false）时把会话相关的缓存都清掉，新手机只拿到 active:false。 */
+  const clearTogetherSessionCaches = () => {
+    togetherQueueSnapshot = null;
+    togetherFavoritesSnapshot = null;
+    togetherPlaybackSnapshot = null;
+    togetherChatHistorySnapshot = null;
+    togetherLyrics.clear();
+    togetherLyricsLatestSongKey = '';
+  };
+
+  /**
+   * 缓存并广播一条 together.* 帧。
+   *
+   * - together.room：完整快照。active:false 清空会话缓存；active:true 时顺带把快照里的
+   *   queue/favorites/playback/messages 同步进各自缓存，保证新手机拿到的子帧不会比快照旧。
+   * - together.queue / favorites / playback / chatHistory / publicRooms：覆盖缓存并广播。
+   * - together.chat：广播并追加到最近聊天缓存；together.chatClear：清空聊天缓存并广播。
+   * - together.lyrics：按 songKey 缓存分片（最多 20 片 / 1MB）；整份或分片都支持。
+   * - together.search / together.error：一次性应答，只广播不缓存。
+   */
+  const ingestTogetherFrame = (kind, payload) => {
+    const data = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+    let frame = { ...data, kind };
+    if (kind === 'together.room') {
+      const active = data.active === true || (data.active === undefined && Boolean(data.room));
+      frame = { ...data, kind, active };
+      togetherRoomSnapshot = frame;
+      if (!active) {
+        clearTogetherSessionCaches();
+      } else {
+        if (Array.isArray(data.queue)) togetherQueueSnapshot = { kind: 'together.queue', queue: data.queue };
+        if (Array.isArray(data.favorites)) togetherFavoritesSnapshot = { kind: 'together.favorites', favorites: data.favorites };
+        if (data.playback && typeof data.playback === 'object') {
+          togetherPlaybackSnapshot = { kind: 'together.playback', playback: data.playback };
+        }
+        if (Array.isArray(data.messages)) {
+          togetherChatHistorySnapshot = {
+            kind: 'together.chatHistory',
+            messages: data.messages.slice(-TOGETHER_CHAT_HISTORY_LIMIT),
+          };
+        }
+      }
+    } else if (kind === 'together.queue') {
+      frame = { ...data, kind, queue: Array.isArray(data.queue) ? data.queue : [] };
+      togetherQueueSnapshot = frame;
+    } else if (kind === 'together.favorites') {
+      frame = { ...data, kind, favorites: Array.isArray(data.favorites) ? data.favorites : [] };
+      togetherFavoritesSnapshot = frame;
+    } else if (kind === 'together.playback') {
+      frame = { ...data, kind };
+      togetherPlaybackSnapshot = frame;
+    } else if (kind === 'together.chatHistory') {
+      const messages = Array.isArray(data.messages) ? data.messages : [];
+      frame = { ...data, kind, messages: messages.slice(-TOGETHER_CHAT_HISTORY_LIMIT) };
+      togetherChatHistorySnapshot = frame;
+    } else if (kind === 'together.chat') {
+      frame = { ...data, kind };
+      // 主进程不一定另外再推一份 chatHistory；这里顺带记进最近记录，新手机也能看到最近几句。
+      const message = frame.message;
+      if (message && typeof message === 'object') {
+        const history = togetherChatHistorySnapshot?.messages || [];
+        const id = message.id;
+        const next = id && history.some((item) => item?.id === id) ? history : [...history, message];
+        togetherChatHistorySnapshot = {
+          kind: 'together.chatHistory',
+          messages: next.slice(-TOGETHER_CHAT_HISTORY_LIMIT),
+        };
+      }
+    } else if (kind === 'together.chatClear') {
+      togetherChatHistorySnapshot = null;
+      frame = { ...data, kind };
+    } else if (kind === 'together.lyrics') {
+      const songKey = String(data.songKey || '');
+      const lines = Array.isArray(data.lines) ? data.lines : [];
+      const chunkFieldsPresent = Number.isInteger(data.chunkIndex) && Number.isInteger(data.chunkCount);
+      const chunked = chunkFieldsPresent
+        && data.chunkCount >= 1
+        && data.chunkIndex >= 0
+        && data.chunkIndex < data.chunkCount;
+      frame = chunked
+        ? { ...data, kind, songKey, chunkIndex: data.chunkIndex, chunkCount: data.chunkCount, lines }
+        : { ...data, kind, songKey, lines };
+      if (songKey) {
+        togetherLyricsLatestSongKey = songKey;
+        // 超过协议分片上限或单首超过 1MB 时不缓存（当前帧仍然广播），新手机按需再 lyricsGet。
+        if (chunked ? data.chunkCount <= TOGETHER_LYRICS_MAX_CHUNKS : true) {
+          const chunkIndex = chunked ? data.chunkIndex : 0;
+          const chunkCount = chunked ? data.chunkCount : 1;
+          let entry = togetherLyrics.get(songKey);
+          if (!entry || entry.chunked !== chunked || entry.chunkCount !== chunkCount) {
+            entry = { chunked, chunkCount, chunks: new Map(), bytes: 0, at: 0 };
+          } else {
+            togetherLyrics.delete(songKey); // 重新插入，保持 Map 的最近使用顺序
+          }
+          const size = Buffer.byteLength(JSON.stringify(lines), 'utf8');
+          const previous = entry.chunks.get(chunkIndex);
+          if (previous !== undefined) {
+            entry.bytes = Math.max(0, entry.bytes - Buffer.byteLength(JSON.stringify(previous), 'utf8'));
+          }
+          entry.chunks.set(chunkIndex, lines);
+          entry.bytes += size;
+          entry.at = Date.now();
+          if (entry.bytes > TOGETHER_LYRICS_MAX_BYTES) {
+            togetherLyrics.delete(songKey);
+            // latest 仍指向 songKey（只是没有缓存了）：不会再把上一首的旧词补发给新手机。
+          } else {
+            togetherLyrics.set(songKey, entry);
+            pruneTogetherLyrics();
+          }
+        }
+      }
+    } else if (kind === 'together.publicRooms') {
+      frame = { ...data, kind, rooms: Array.isArray(data.rooms) ? data.rooms : [] };
+      togetherPublicRoomsSnapshot = frame;
+    }
+    if (wsServer) wsServer.broadcast(JSON.stringify(frame));
+  };
+
+  /** 新手机连上时要补发的 together 帧：房间 → 队列 → 收藏 → 播放 → 聊天 → 歌词 → 公开房间。 */
+  const togetherInitialFrames = () => {
+    const frames = [togetherRoomSnapshot || { kind: 'together.room', active: false }];
+    if (togetherQueueSnapshot) frames.push(togetherQueueSnapshot);
+    if (togetherFavoritesSnapshot) frames.push(togetherFavoritesSnapshot);
+    if (togetherPlaybackSnapshot) frames.push(togetherPlaybackSnapshot);
+    if (togetherChatHistorySnapshot) frames.push(togetherChatHistorySnapshot);
+    const playingSong = togetherRoomSnapshot?.playback?.song || togetherPlaybackSnapshot?.playback?.song || null;
+    const playingKey = playingSong?.source && playingSong?.id ? `${playingSong.source}:${playingSong.id}` : '';
+    // 已经切到下一首时，别把上一首的缓存歌词当成当前歌词补发给新手机（手机端按 songKey 归并）。
+    const lyricsRelevant = !playingKey || playingKey === togetherLyricsLatestSongKey;
+    if (togetherLyricsLatestSongKey && lyricsRelevant) {
+      const entry = togetherLyrics.get(togetherLyricsLatestSongKey);
+      if (entry) {
+        if (entry.chunked) {
+          for (let index = 0; index < entry.chunkCount; index += 1) {
+            const lines = entry.chunks.get(index);
+            if (lines) {
+              frames.push({
+                kind: 'together.lyrics',
+                songKey: togetherLyricsLatestSongKey,
+                chunkIndex: index,
+                chunkCount: entry.chunkCount,
+                lines,
+              });
+            }
+          }
+        } else {
+          const lines = entry.chunks.get(0);
+          if (lines) {
+            frames.push({ kind: 'together.lyrics', songKey: togetherLyricsLatestSongKey, lines });
+          }
+        }
+      }
+    }
+    if (togetherPublicRoomsSnapshot) frames.push(togetherPublicRoomsSnapshot);
+    return frames;
+  };
+
+  /**
+   * 如果主进程的 together client 暴露了 getRemoteSnapshot()，新手机连上时就顺手拉一份
+   * 发给它（支持同步返回或 Promise）。缓存帧已经在前面发过，这份是主进程的当前真值。
+   */
+  const pullTogetherSnapshotInto = (client) => {
+    if (!togetherClient || typeof togetherClient.getRemoteSnapshot !== 'function') return;
+    let current = null;
+    try {
+      current = togetherClient.getRemoteSnapshot();
+    } catch (error) {
+      log?.warn?.('remote: together snapshot unavailable', error);
+      return;
+    }
+    const sendValue = (value) => {
+      if (!value || typeof value !== 'object' || !client.isOpen()) return;
+      const frame = typeof value.kind === 'string' && value.kind.startsWith('together.')
+        ? value
+        : { ...value, kind: 'together.room', active: value.active === true || Boolean(value.room) };
+      client.send(JSON.stringify(frame));
+    };
+    if (current && typeof current.then === 'function') {
+      Promise.resolve(current)
+        .then(sendValue)
+        .catch((error) => log?.warn?.('remote: together snapshot failed', error));
+      return;
+    }
+    sendValue(current);
+  };
+
   const onlineCount = () => onlineTokens().size;
 
   /**
@@ -420,12 +646,34 @@ function createRemoteServer({
       }
       lyricChunks.delete(songId);
       snapshot = { ...(snapshot || {}), lyrics: merged, songId, kind: 'state', at: Date.now() };
+    } else if (typeof kind === 'string' && kind.startsWith('together.')) {
+      // 一起听的帧有各自的缓存策略（见 ingestTogetherFrame），广播在 helper 里完成。
+      ingestTogetherFrame(kind, payload);
+      return;
     } else {
       // position 等高频小包：不改写快照主体，直接广播轻量消息。
       if (wsServer) wsServer.broadcast(JSON.stringify({ kind, ...(payload || {}) }));
       return;
     }
     if (wsServer) wsServer.broadcast(JSON.stringify(snapshot));
+  };
+
+  /**
+   * 一起听帧的便捷入口（`attachTogether` 之外的可选帮手）：接受 `{ kind, payload }`、
+   * 扁平的 `{ kind, ...fields }`，或者没有 kind 的完整房间快照（按 together.room 处理）。
+   */
+  const ingestTogether = (snapshot) => {
+    if (!snapshot || typeof snapshot !== 'object') return false;
+    if (typeof snapshot.kind === 'string' && snapshot.kind.startsWith('together.')) {
+      const { kind, payload, ...rest } = snapshot;
+      const body = payload && typeof payload === 'object' && !Array.isArray(payload)
+        ? { ...rest, ...payload }
+        : rest;
+      ingest(kind, body);
+      return true;
+    }
+    ingest('together.room', snapshot);
+    return true;
   };
 
   /** 渲染侧推上来的配置：存一份给新连接，同时广播给已连的手机。 */
@@ -655,6 +903,9 @@ function createRemoteServer({
         if (windowSnapshot) client.send(JSON.stringify(windowSnapshot));
         if (themeSnapshot) client.send(JSON.stringify(themeSnapshot));
         if (lyricStylesSnapshot) client.send(JSON.stringify(lyricStylesSnapshot));
+        // 一起听的状态排在原有帧之后补发：房间快照及队列/收藏/播放/聊天/歌词/公开房间。
+        for (const frame of togetherInitialFrames()) client.send(JSON.stringify(frame));
+        pullTogetherSnapshotInto(client);
         client.onMessage((text) => {
           let command;
           try { command = JSON.parse(text); } catch { return; }
@@ -776,6 +1027,17 @@ function createRemoteServer({
 
   return {
     ingest, status, start, stop, setConfig,
+    /** 一起听帧入口（供主进程 onRemoteFrame 之外的地方直接喂快照）。 */
+    ingestTogether,
+    /**
+     * 挂上主进程的 together client（可为 null 解绑）。这里只存引用：正常状态更新由
+     * client 的 onRemoteFrame 回调调用 ingest('together.*'); 若 client 暴露
+     * getRemoteSnapshot()，新手机连上时会再拉一次房间快照。
+     */
+    attachTogether: (client) => {
+      togetherClient = client && typeof client === 'object' ? client : null;
+      return Boolean(togetherClient);
+    },
     disconnectDevice,
     /** 设备备注（面板「备注」按钮）。 */
     setNote: (tokenHash, note) => pairing.setNote(tokenHash, note),
