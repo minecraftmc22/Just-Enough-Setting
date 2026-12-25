@@ -1884,6 +1884,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
   };
 
   const queueTitle = el('div', { fontSize: '12px', fontWeight: '600' }, t('together.room.queue'));
+  const queueHint = el('div', { fontSize: '11px', opacity: TOKENS.muted, lineHeight: '1.45' }, t('together.room.queueSyncHint'));
   const queueHost = el('div', { display: 'flex', flexDirection: 'column', gap: '4px' });
   const searchInput = createTextInput({
     label: t('together.room.search'),
@@ -1934,48 +1935,13 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
         toast(t('together.room.importQueueEmpty'), 'info');
         return;
       }
-      if (isHost) {
-        const result = await rpc('together.queue.replace', { songs });
-        if (isFailure(result)) {
-          failToast(result);
-          return;
-        }
-        toast(t('together.room.importQueueDone', { added: songs.length, skipped }), 'success');
-      } else {
-        let added = 0;
-        let failed = 0;
-        for (const song of songs) {
-          const result = await rpc('together.queue.add', { song, position: 'end' });
-          if (isFailure(result)) failed += 1;
-          else added += 1;
-        }
-        toast(failed
-          ? t('together.room.importQueuePartial', { added, skipped, failed })
-          : t('together.room.importQueueDone', { added, skipped }), failed ? 'info' : 'success');
+      const result = await rpc('together.queue.replace', { songs });
+      if (isFailure(result)) {
+        failToast(result);
+        return;
       }
+      toast(t('together.room.importQueueDone', { added: songs.length, skipped }), 'success');
       await refresh();
-    },
-  });
-  const applyToFoliaButton = createButton({
-    label: t('together.room.applyToFolia'),
-    onClick: async () => {
-      if (typeof bridge?.applyRoomQueueToFolia !== 'function') {
-        toast(t('together.room.applyToFoliaUnavailable'), 'error');
-        return;
-      }
-      let result;
-      try {
-        result = await bridge.applyRoomQueueToFolia();
-      } catch (error) {
-        toast(error?.message || t('together.error.generic'), 'error');
-        return;
-      }
-      const total = Number(result?.total) || 0;
-      const resolved = Number(result?.resolved) || 0;
-      const failed = Array.isArray(result?.failed) ? result.failed.length : Math.max(0, total - resolved);
-      toast(failed
-        ? t('together.room.applyToFoliaPartial', { resolved, failed, total })
-        : t('together.room.applyToFoliaDone', { resolved, total }), failed ? 'info' : 'success');
     },
   });
   const queuePlaylistNameInput = createTextInput({
@@ -2042,13 +2008,14 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     ),
     sectionBlock(
       queueTitle,
+      queueHint,
       queueHost,
       searchInput.root,
       providerSelect.root,
       searchButton,
       searchResultsHost,
       applyPlaylistHost,
-      makeButtonRow(importQueueButton, applyToFoliaButton),
+      makeButtonRow(importQueueButton),
       queuePlaylistNameInput.root,
       saveQueuePlaylistButton,
     ),
