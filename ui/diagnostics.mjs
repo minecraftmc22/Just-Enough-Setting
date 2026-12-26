@@ -15,7 +15,6 @@ const VERSION = new URL(import.meta.url).search;
 const { describeFragments, lineTranslation, wordsRevealed } = await import(`../lib/compose.mjs${VERSION}`);
 const { MOD_VERSION } = await import(`../lib/config.mjs${VERSION}`);
 const { el, setText } = await import(`./dom.mjs${VERSION}`);
-const { steamStateText, steamDetailText } = await import(`./steam-section.mjs${VERSION}`);
 
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, monospace';
 const REFRESH_MS = 500;
@@ -71,10 +70,6 @@ export const createDiagnosticsView = ({ controller, t, variant = 'panel' }) => {
     hostLine: createRow(t('diag.hostLine')),
     smtc: createRow(t('diag.smtc'), { mono: false }),
     pageTitle: createRow(t('diag.pageTitle'), { mono: false }),
-    // Steam 两行：连接状态（它到底连上没有）与当前推送的文本（Steam 上真的会显示成什么）。
-    // 这两件事常常被混为一谈——「面板上写着在线但好友列表没变」和「压根没登录」是两种毛病。
-    steam: createRow(t('diag.steam'), { mono: false }),
-    steamText: createRow(t('diag.steamText'), { mono: false }),
     layout: createRow(t('diag.layout'), { mono: false }),
   };
   rows.layout.node.title = t('hint.spaceGlyph');
@@ -113,7 +108,7 @@ export const createDiagnosticsView = ({ controller, t, variant = 'panel' }) => {
   root.append(title);
   // HUD 只留排查歌词 / 编排真正需要的几行，避免糊住半个播放页。
   Object.entries(rows).forEach(([key, row]) => {
-    if (isHud && (key === 'modVersion' || key === 'source' || key === 'pageTitle' || key === 'layout' || key === 'steam' || key === 'steamText')) return;
+    if (isHud && (key === 'modVersion' || key === 'source' || key === 'pageTitle' || key === 'layout')) return;
     root.append(row.node);
   });
 
@@ -183,25 +178,6 @@ export const createDiagnosticsView = ({ controller, t, variant = 'panel' }) => {
     setText(rows.pageTitle.value, snapshot.hostConsent && options.pageTitleEnabled && composed.pageTitle
       ? composed.pageTitle
       : t('diag.idle'));
-
-    // Steam：一个在 Electron 主进程里跑的长连接，渲染侧只看得到轮询回来的那份快照。
-    // 「在线但好友列表没变」和「压根没登录」是两种毛病，所以状态与推送文本分成两行。
-    const steam = snapshot.steam?.status ?? null;
-    if (!options.steamEnabled) {
-      setText(rows.steam.value, t('steam.detail.disabled'));
-      setText(rows.steam.sub, '');
-      setText(rows.steamText.value, t('diag.idle'));
-      setText(rows.steamText.sub, '');
-    } else {
-      setText(rows.steam.value, steamStateText(steam, t));
-      // 明细里的换行在诊断行里换成 ·（一行一行的排版在这里放不下）。
-      setText(rows.steam.sub, steamDetailText(steam, t, true).replace(/\n/gu, ' · '));
-      const reported = steam?.playing || steam?.pending || '';
-      setText(rows.steamText.value, reported || t('diag.none'));
-      setText(rows.steamText.sub, steam?.available === false
-        ? t('steam.state.unavailable')
-        : t('steam.detail.maxLength', { count: steam?.maxLength ?? 0 }));
-    }
 
     // 标题栏的编排描述：空格在这里显示成 ␣，所以「加了连接符却没看出区别」一眼就能定位。
     setText(rows.layout.value, describeFragments(snapshot.config.layout.smtcTitle, (kind) => t(`fragment.${kind}`)) || t('diag.none'));

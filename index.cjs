@@ -1,13 +1,9 @@
 /*
- * main 入口：Steam 状态。
+ * main 入口：手机遥控服务器与「一起听」客户端。
  *
- * 这一层是跑在 Electron 主进程里的 Node，所以能 require npm 包、能开长连接 ——
- * 渲染侧做不到的正是这两件事（`window.electron` 是 contextBridge 暴露的只读桥，
- * 模组没法从渲染进程改写它）。
- *
- * 真正的 Steam 协议实现在 `steam/vendor.cjs`（esbuild 产物，源码是 `steam/connector.mjs`）。
- * 这里只做三件事：把连接器挂到宿主给的生命周期上、把它的能力暴露成 RPC、以及在
- * 依赖缺失时降级成"功能不可用"而不是让整个模组挂掉。
+ * 这一层是跑在 Electron 主进程里的 Node：手机遥控要 listen 端口、开 UDP 发现与 WebSocket，
+ * 一起听要连用户的 Canopy-Server；渲染侧做不到的正是这些。Steam 的「正在玩」已在 1.10.0
+ * 拆到附属模组 Just-Enough-Setting Steam，这里不含 Steam 代码。
  */
 
 'use strict';
@@ -31,107 +27,23 @@ const createRemoteUnavailable = (reason) => ({
   discovery: false,
 });
 
-/** 连接器缺失时的统一答复：形状与 connector.status() 一致，面板不用分支处理。 */
-const createUnavailableStatus = (reason) => ({
-  available: false,
-  reason: String(reason || 'unknown'),
-  state: 'error',
-  accountName: '',
-  steamId: '',
-  personaName: '',
-  guardDomain: null,
-  guardWrong: false,
-  guardMode: null,
-  guardRemote: false,
-  playing: '',
-  pending: '',
-  online: false,
-  needsGuard: false,
-  lastError: 'steam-dependency-missing',
-  lastErrorCode: null,
-  lastErrorName: null,
-  updatedAt: Date.now(),
-  onlineSince: 0,
-  maxLength: 128,
-});
-
 module.exports = function activate(api) {
   const log = api.log;
-  let connector = null;
-  let loadFailure = '';
-  let restored = false;
 
+  // 1.10.0 把 Steam 状态拆到了附属模组 Just-Enough-Setting Steam：本模组旧的 api.storage 里
+  // 可能还留着当时的刷新令牌与账号名（1.9.5 及以前存在这里）。功能已不在 JES，顺手清掉这两键。
   try {
-    // eslint-disable-next-line global-require, import/no-dynamic-require
-    const vendor = require(path.join(__dirname, 'steam', 'vendor.cjs'));
-    const factory = vendor.createSteamConnector || vendor.default;
-    if (typeof factory !== 'function') {
-      throw new Error('steam vendor does not export createSteamConnector');
-    }
-    // `api.storage` 是宿主给这个模组的数据文件（需要 filesystem.data 权限）；
-    // Folium 1.5 把它放在 `api.storage.data` 下面，Folium 2 起只有 api.storage 本身。
-    // 权限没给时退回"这次会话里有效"的凭据。
     const storage = api.storage ?? null;
-    connector = factory({ storage, log });
-  } catch (error) {
-    loadFailure = error?.message || String(error);
-    log?.error?.('the Steam connector could not be loaded', error);
-  }
-
-  const unavailable = () => createUnavailableStatus(loadFailure);
-  const call = (method, ...args) => {
-    if (!connector) return unavailable();
-    try {
-      return connector[method](...args);
-    } catch (error) {
-      log?.error?.(`steam connector ${method} failed`, error);
-      return { ok: false, error: { message: error?.message || String(error) } };
+    if (storage && typeof storage.delete === 'function') {
+      void Promise.allSettled([storage.delete('steam.refreshToken'), storage.delete('steam.accountName')]);
     }
-  };
-
-  // 名字要匹配宿主校验的 /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/ —— 冒号不在允许集合里，
-  // 写成 `steam:status` 会在 activate 这一行直接抛错（整个 main 入口跟着废掉）。
-  api.rpc.handle('steam.status', () => (connector ? connector.status() : unavailable()));
-  api.rpc.handle('steam.publish', (text) => call('publish', text));
-
-  // 只有在渲染侧真的用这个功能时才登录：装了模组但只想要 SMTC / 网页标题的人，
-  // 不该因为启用了模组就被动连上 Steam。
-  api.rpc.handle('steam.restore', async () => {
-    if (!connector) return unavailable();
-    if (restored) return connector.status();
-    restored = true;
-    await connector.restore();
-    return connector.status();
-  });
-
-  api.rpc.handle('steam.login', async (details) => {
-    if (!connector) return unavailable();
-    restored = true;
-    const result = await connector.login(details || {});
-    return { ...result, status: connector.status() };
-  });
-
-  api.rpc.handle('steam.guard', async (code) => {
-    if (!connector) return unavailable();
-    const result = await connector.submitGuard(code);
-    return { ...result, status: connector.status() };
-  });
-
-  api.rpc.handle('steam.logout', () => {
-    if (!connector) return unavailable();
-    return { ...call('logout'), status: connector.status() };
-  });
-
-  api.rpc.handle('steam.forget', async () => {
-    if (!connector) return unavailable();
-    await connector.forget();
-    restored = false;
-    return { ok: true, status: connector.status() };
-  });
+  } catch (error) {
+    log?.warn?.('could not clear legacy Steam credentials', error);
+  }
 
   // ---------------------------------------------------------------- 手机遥控
   //
-  // 与 Steam 完全独立的命名空间（remote.* vs steam.*）。服务器默认不启动：
+  // 与一起听完全独立的命名空间（remote.* vs together.*）。服务器默认不启动：
   // 用户在整页打开开关后才会 listen。容器里没有 require 到 remote/server 时降级成 unavailable。
   let remote = null;
   let remoteLoadFailure = '';
@@ -227,7 +139,7 @@ module.exports = function activate(api) {
     if (!remote) return { ok: false, status: createRemoteUnavailable(remoteLoadFailure) };
     await remoteReady;
     remote.setEnabled(value);
-    // 开 → 启动服务器；关 → 停掉。start/stop 出错交给调用方展示，不影响 Steam。
+    // 开 → 启动服务器；关 → 停掉。start/stop 出错交给调用方展示，不影响其它功能。
     if (remote.enabled) {
       try {
         await remote.start();
@@ -330,7 +242,7 @@ module.exports = function activate(api) {
 
   // ---------------------------------------------------------------- 一起听
   //
-  // 与 Steam / 手机遥控独立的命名空间（together.*）。连接 Canopy-Server、
+  // 与手机遥控独立的命名空间（together.*）。连接 Canopy-Server、
   // 维护权威快照缓存；事件经 together.event 推给渲染侧，房间视图再经 onRemoteFrame
   // 交给手机遥控服务器缓存/广播（remote.ingest 由 J 的工作流维护）。
   const createTogetherUnavailableStatus = (reason) => ({
@@ -479,17 +391,12 @@ module.exports = function activate(api) {
   api.rpc.handle('together.execResult', togetherCall('execResult'));
 
   // 停用时把长连接关掉。`api.onDispose` 与 activate 返回的函数都会走到这里（宿主两条都认），
-  // 所以用一次性开关兜住，别让 connector.dispose 跑第二遍。
+  // 所以用一次性开关兜住，别让清理跑第二遍。
   // （Folium 1.5 把这一步叫 `api.lifecycle.onDeactivate`，Folium 2 起没有这个名字了。）
   let disposed = false;
   const shutdown = () => {
     if (disposed) return;
     disposed = true;
-    try {
-      connector?.dispose();
-    } catch (error) {
-      log?.warn?.('could not shut the Steam connector down', error);
-    }
     try {
       together?.dispose();
     } catch (error) {

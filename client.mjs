@@ -1,14 +1,15 @@
 // mods/Just-Enough-Setting/client.mjs
-// Just Enough Setting：把系统媒体（Windows SMTC / 媒体浮窗）的三行、标签页标题与 Steam 好友列表里那句
-// 「正在玩」交给可拖拽的片段列表编排。系统媒体与标签页是 client 一个人干的；Steam 要登录用户的账号、
-// 开长连接，所以那部分走 main 入口（index.cjs），client 只经 rpc 推文本、轮询状态。
+// Just Enough Setting：把系统媒体（Windows SMTC / 媒体浮窗）的三行、标签页标题与手机端三行
+// 交给可拖拽的片段列表编排。这些都在渲染进程里画 / 改；主进程入口（index.cjs）跑手机遥控服务
+// 与「一起听」客户端，client 经 rpc 与它通信。Steam 的「正在玩」已在 1.10.0 拆到附属模组
+// Just-Enough-Setting Steam（它注册的「Steam」栏会出现在本模组的设置界面里）。
 //
 // 这个入口只做装配：建 controller（运行时总装），然后把面板、播放页探针和命令注册进宿主的注册表，
 // 其余实现都在 lib/ 与 ui/ 里。返回值是模组自己的清理函数，宿主停用 / 重载模组时会先调它，
 // 再撤下本模组注册的所有条目。
 //
 // 想改行为的话先看这些位置：
-//   lib/config.mjs      片段类型（含逐词歌词 / 播放时长）、五个目标、默认编排、预设、导入导出格式
+//   lib/config.mjs      片段类型（含逐词歌词 / 播放时长）、编排目标、默认编排、预设、导入导出格式
 //   lib/compose.mjs     片段列表 → 一行文本的拼接规则（进度条模板也在这里）
 //   lib/clock.mjs       歌词行号与「精确排期到行时间戳 / 词时间戳」
 //   lib/media-session.mjs 系统媒体接管层
@@ -168,7 +169,7 @@ export default function activate(folium) {
     commands.register({
       id: 'open-player-tab',
       label: { 'zh-CN': '在播放页面板里打开 JES', en: 'Open JES in the player panel' },
-      description: { 'zh-CN': '切到播放页，在右侧面板里打开 JES：一起听、手机遥控、系统媒体与 Steam 等设置。', en: 'Switch to the player and open JES in the side panel: Listen Together, phone remote, system media, Steam and more.' },
+      description: { 'zh-CN': '切到播放页，在右侧面板里打开 JES：一起听、手机遥控、系统媒体与片段编排等设置。', en: 'Switch to the player and open JES in the side panel: Listen Together, phone remote, system media and more.' },
       keywords: ['一起听', 'listen together', 'jes', 'player panel', 'side panel', '面板', '播放页', '遥控'],
       run: () => {
         folium.ui.navigate('player');

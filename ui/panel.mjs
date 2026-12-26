@@ -29,8 +29,8 @@ const {
   createSection, createSelect, createSlider, createSwitch, createTextarea, debounce, el,
 } = await import(`./dom.mjs${VERSION}`);
 const { createDiagnosticsView } = await import(`./diagnostics.mjs${VERSION}`);
-const { createSteamSection } = await import(`./steam-section.mjs${VERSION}`);
 const { createFragmentList } = await import(`./fragment-list.mjs${VERSION}`);
+const { getAddonRegistry } = await import(`../lib/addons.mjs${VERSION}`);
 const { createRemoteSection } = await import(`./remote-section.mjs${VERSION}`);
 const { createTogetherSection } = await import(`./together-section.mjs${VERSION}`);
 const { createDevicesSection } = await import(`./devices.mjs${VERSION}`);
@@ -364,17 +364,15 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
   PHONE_TARGETS.forEach((target) => phoneSection.body.append(createTargetBlock(target)));
   contentHost.append(phoneSection.root);
 
-  // ---------------------------------------------------------------- Steam
-  // 排在编排之后、预设之前：它既是「又一栏编排」（steamText），也带着自己的开关与登录区。
-  const steamSection = createSteamSection({
-    controller,
-    t,
-    toast,
-    commit: commitLocal,
-    renderTarget: createTargetBlock,
-  });
-  cleanups.push(() => steamSection.dispose());
-  contentHost.append(steamSection.root);
+  // ---------------------------------------------------------------- 附加组件
+  // 配套模组（例如 Just-Enough-Setting Steam）经附加组件注册表（lib/addons.mjs）往 JES 的设置里
+  // 加一栏：这里只负责把容器交出去、收好清理函数，不关心组件里是什么。
+  // 平铺变体（模组设置面板）的挂载区在「手机端编排」之后、「快速预设」之前；分栏变体在
+  // 下面的分栏导航里为每个组件多出一栏。没装组件时这里什么都不显示，界面与原来一样。
+  const addonRegistry = getAddonRegistry();
+  const addonCleanups = new Map();
+  const addonContainer = el('div', { display: 'flex', flexDirection: 'column', gap: '12px' });
+  if (!paged) contentHost.append(addonContainer);
 
   // ---------------------------------------------------------------- 快速预设
   const presetSection = createSection(t('group.presets'));
@@ -551,73 +549,167 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
 
   // ---------------------------------------------------------------- 分栏导航
   //
-  // 整页和面板标签页的内容都很长：一起听、遥控、同意、开关、歌词同步、三套编排、Steam、预设、
-  // 导入导出、诊断。顶部给一条导航栏，点哪一栏下面就**只显示那一栏**——一屏看完一类设置，不用一路往下滚。
+  // 整页和面板标签页的内容都很长：一起听、遥控、同意、开关、歌词同步、三套编排、附加组件
+  // （例如 Steam）自己的一栏、预设、导入导出、诊断。顶部给一条导航栏，点哪一栏下面就
+  // **只显示那一栏**——一屏看完一类设置，不用一路往下滚。
   // 上次停留的栏记在模块级变量里，重开还停在原地；整页与面板标签页各记各的。
-  if (paged) {
-    if (remoteSection) {
-      const groups = [
-        ...(togetherSection
-          ? [{ id: 'together', label: t('category.together'), nodes: [togetherSection.root] }]
-          : []),
-        { id: 'remote', label: t('category.remote'), nodes: [remoteSection.root] },
-        { id: 'options', label: t('category.options'), nodes: [consentSection.root, switchesSection.root, syncSection.root] },
-        { id: 'layout', label: t('category.layout'), nodes: [smtcSection.root, pageTitleSection.root, phoneSection.root] },
-        { id: 'steam', label: t('category.steam'), nodes: [steamSection.root] },
-        { id: 'more', label: t('category.more'), nodes: [presetSection.root, ioSection.root, diagnosticsSection.root] },
-      ];
+  const rememberCategory = (id) => {
+    activeCategory = id;
+    if (variant === 'tab') lastTabCategory = id;
+    else lastPageCategory = id;
+  };
 
-      // 上次停留的栏可能在这次版本里被移除了（比如旧的分类改名）：退回默认栏（整页「遥控」、
-      // 面板标签页「一起听」），没有就用第一栏。
-      const inTab = variant === 'tab';
-      const defaultCategory = inTab ? 'together' : 'remote';
-      const groupIds = groups.map((group) => group.id);
-      const remembered = inTab ? lastTabCategory : lastPageCategory;
-      const initialCategory = groupIds.includes(remembered)
-        ? remembered
-        : (groupIds.includes(defaultCategory) ? defaultCategory : groupIds[0]);
+  /** 卸载当前挂载的全部附加组件（组件列表变化、面板卸载时调用）。 */
+  const unmountAddons = () => {
+    addonCleanups.forEach((cleanup) => {
+      try {
+        cleanup();
+      } catch (error) {
+        console.warn('[jes] an addon cleanup failed', error);
+      }
+    });
+    addonCleanups.clear();
+  };
 
-      // 每栏一个 pane：append 会把节点从 contentHost 里搬过来（同一节点只会存在于一处）。
-      const panes = new Map();
-      groups.forEach((group) => {
-        const pane = el('div', { display: 'flex', flexDirection: 'column', gap: '12px' });
-        group.nodes.forEach((node) => pane.append(node));
-        panes.set(group.id, pane);
-        contentHost.append(pane);
-      });
-
-      const applyPane = (id) => {
-        panes.forEach((pane, key) => {
-          pane.style.display = key === id ? 'flex' : 'none';
-        });
-      };
-
-      /** 记住停留的栏：整页与面板标签页各记各的，互不覆盖。 */
-      const rememberCategory = (id) => {
-        activeCategory = id;
-        if (inTab) lastTabCategory = id;
-        else lastPageCategory = id;
-      };
-
-      const sectionNav = createSectionNav({
-        items: groups.map(({ id, label }) => ({ id, label })),
-        initialId: initialCategory,
-        compact: inTab,
-        onSelect: (id) => {
-          rememberCategory(id);
-          applyPane(id);
-          // 换栏回到顶部：上一栏滚到一半的位置不该带进下一栏。
-          root.scrollTop = 0;
-        },
-      });
-      cleanups.push(() => sectionNav.dispose());
-
-      applyPane(sectionNav.activeId);
-      rememberCategory(sectionNav.activeId);
-      root.append(sectionNav.root);
+  /** 把一个附加组件挂进给定容器，并记下清理函数。 */
+  const mountAddonInto = (def, host) => {
+    let cleanup = null;
+    try {
+      cleanup = def.mount(host, { variant });
+    } catch (error) {
+      console.warn(`[jes] addon ${def.id} failed to mount`, error);
     }
+    addonCleanups.set(def.id, () => {
+      try {
+        cleanup?.();
+      } catch (error) {
+        console.warn(`[jes] addon ${def.id} cleanup failed`, error);
+      }
+      host.remove();
+    });
+  };
+
+  /** 平铺（设置面板）变体：组件按注册顺序依次挂在 addonContainer 里。 */
+  const syncFlatAddons = () => {
+    unmountAddons();
+    addonContainer.replaceChildren();
+    addonRegistry.list().forEach((def) => {
+      const host = el('div', { display: 'flex', flexDirection: 'column', gap: '10px', minWidth: '0' });
+      addonContainer.append(host);
+      mountAddonInto(def, host);
+    });
+  };
+
+  let sectionNavInstance = null;
+  let navRootEl = null;
+  const pagedPanes = new Map();
+
+  /** 整页 / 面板标签页：按当前组件列表重建分栏与内容（首次挂载与组件增删时调用）。 */
+  const buildPaged = () => {
+    try {
+      sectionNavInstance?.dispose?.();
+    } catch { /* noop */ }
+    sectionNavInstance = null;
+    navRootEl?.remove();
+    navRootEl = null;
+    pagedPanes.forEach((pane) => pane.remove());
+    pagedPanes.clear();
+    unmountAddons();
+    // 没有遥控区（降级形态）就只留原来的平铺内容。
+    if (!remoteSection) return;
+
+    const addons = addonRegistry.list();
+    const groups = [
+      ...(togetherSection
+        ? [{ id: 'together', label: t('category.together'), nodes: [togetherSection.root] }]
+        : []),
+      { id: 'remote', label: t('category.remote'), nodes: [remoteSection.root] },
+      { id: 'options', label: t('category.options'), nodes: [consentSection.root, switchesSection.root, syncSection.root] },
+      { id: 'layout', label: t('category.layout'), nodes: [smtcSection.root, pageTitleSection.root, phoneSection.root] },
+      // 附加组件排在「编排」与「其他」之间（原来 Steam 分栏的位置）。
+      ...addons.map((def) => ({
+        id: `addon:${def.id}`,
+        label: pickLabel(def.label, locale),
+        nodes: [],
+        addon: def,
+      })),
+      { id: 'more', label: t('category.more'), nodes: [presetSection.root, ioSection.root, diagnosticsSection.root] },
+    ];
+
+    // 上次停留的栏可能在这次版本里被移除了（比如旧的分类改名、附加组件被卸载）：退回默认栏
+    // （整页「遥控」、面板标签页「一起听」），没有就用第一栏。
+    const inTab = variant === 'tab';
+    const defaultCategory = inTab ? 'together' : 'remote';
+    const groupIds = groups.map((group) => group.id);
+    const remembered = inTab ? lastTabCategory : lastPageCategory;
+    const initialCategory = groupIds.includes(remembered)
+      ? remembered
+      : (groupIds.includes(defaultCategory) ? defaultCategory : groupIds[0]);
+
+    // 每栏一个 pane：append 会把节点从 contentHost 里搬过来（同一节点只会存在于一处）。
+    groups.forEach((group) => {
+      const pane = el('div', { display: 'flex', flexDirection: 'column', gap: '12px' });
+      group.nodes.forEach((node) => pane.append(node));
+      if (group.addon) {
+        // 组件自己画它的界面；容器归 JES 管，只负责给和收。
+        const host = el('div', { display: 'flex', flexDirection: 'column', gap: '10px', minWidth: '0' });
+        pane.append(host);
+        pagedPanes.set(group.id, pane);
+        contentHost.append(pane);
+        mountAddonInto(group.addon, host);
+        return;
+      }
+      pagedPanes.set(group.id, pane);
+      contentHost.append(pane);
+    });
+
+    const applyPane = (id) => {
+      pagedPanes.forEach((pane, key) => {
+        pane.style.display = key === id ? 'flex' : 'none';
+      });
+    };
+
+    sectionNavInstance = createSectionNav({
+      items: groups.map(({ id, label }) => ({ id, label })),
+      initialId: initialCategory,
+      compact: inTab,
+      onSelect: (id) => {
+        rememberCategory(id);
+        applyPane(id);
+        // 换栏回到顶部：上一栏滚到一半的位置不该带进下一栏。
+        root.scrollTop = 0;
+      },
+    });
+    navRootEl = sectionNavInstance.root;
+
+    applyPane(sectionNavInstance.activeId);
+    rememberCategory(sectionNavInstance.activeId);
+    // 导航在内容上方：contentHost 已在 root 里就插在它前面，否则先追加导航。
+    if (contentHost.parentNode === root) root.insertBefore(navRootEl, contentHost);
+    else root.append(navRootEl);
+  };
+
+  if (paged) {
     // 即使没有遥控区（降级形态），内容也要挂上去，否则整页是空的。
     root.append(contentHost);
+    buildPaged();
+  } else {
+    syncFlatAddons();
+  }
+  cleanups.push(unmountAddons);
+  cleanups.push(() => {
+    try {
+      sectionNavInstance?.dispose?.();
+    } catch { /* noop */ }
+  });
+  // 附加组件增删（配套模组启用/停用/重载）：重建挂载区，不留空壳留旧界面。
+  cleanups.push(addonRegistry.subscribe(() => {
+    if (root.isConnected) syncAddons();
+  }));
+
+  function syncAddons() {
+    if (paged) buildPaged();
+    else syncFlatAddons();
   }
 
   // ---------------------------------------------------------------- 重画
@@ -631,7 +723,6 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
     else syncSwitchGates();
     syncOffsetRows(config);
     lists.forEach((list) => list.update(config.layout[list.target]));
-    steamSection.update();
     if (ioSection.root.open) exportArea.value = controller.getConfigText();
     diagnostics.repaint();
   }
@@ -651,8 +742,6 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
       renderedSignature = signature;
     }
     lists.forEach((list) => list.refreshPreview());
-    // Steam 的连接状态在 main 侧，只会经轮询回来：每次通知都顺手刷一遍状态牌。
-    steamSection.update();
     if (ioSection.root.open && !isFocusedInside(exportArea)) {
       exportArea.value = controller.getConfigText();
     }
