@@ -1,10 +1,13 @@
 // mods/Just-Enough-Setting/ui/panel.mjs
 // 模组自己的设置面板。
 //
-// 同一份界面挂两处：
-//   - settingsSections 的 settingsPanel：模组管理面板里展开这个模组就能看到；
-//   - homeTabs：首页导航里的整页（v1.4 起取代原来的 playerPanelTabs），空间最宽裕，
-//     folium.ui.openHomeTab('remote') 打开。整页顶部还会挂上「手机遥控」那一块。
+// 同一份界面挂三处：
+//   - settingsSections 的 settingsPanel：模组管理面板里展开这个模组就能看到（variant 'section'，
+//     不分栏，所有区块竖着排）；
+//   - homeTabs：首页导航里的整页（v1.4 起取代原来的 playerPanelTabs，variant 'page'），空间最宽裕，
+//     folium.ui.openHomeTab('remote') 打开。整页顶部还会挂上「手机遥控」那一块；
+//   - playerPanelTabs：播放页右侧面板里的标签页（v1.9.5 又挂回来，variant 'tab'），和整页同一套
+//     分栏界面，只是收窄成一列、打开默认停在「一起听」；标题旁有直达整页的按钮。
 //
 // 值的真源始终是宿主的参数（settingsSections.settings + params）：面板只负责画法，
 // 所有写入都经 controller → params.set，因此持久化、校验、随「视觉配置」导入导出都由宿主承担。
@@ -17,7 +20,7 @@
 const VERSION = new URL(import.meta.url).search;
 
 const {
-  MOD_VERSION, PHONE_TARGETS, PRESETS,
+  MOD_VERSION, PHONE_TARGETS, PRESETS, HOME_TAB_ID,
   compareVersion, configFileName, diffConfig, parseConfig,
 } = await import(`../lib/config.mjs${VERSION}`);
 const { createTranslator, pickLabel } = await import(`../lib/i18n.mjs${VERSION}`);
@@ -51,6 +54,8 @@ const configSignature = (config) => JSON.stringify([config.layout, config.option
 
 /** 上次在整页里看的那一栏：重开面板还停在那一栏，不用重新找。 */
 let lastPageCategory = 'remote';
+/** 播放器面板标签页自己记的那一栏：打开默认停在「一起听」，不和整页的停留栏混用。 */
+let lastTabCategory = 'together';
 
 /** 焦点在不在自己这块界面里：在的话，外部改动也只刷新文本，不重建 DOM。 */
 const isFocusedInside = (root) => {
@@ -65,15 +70,15 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
   const t = createTranslator(locale);
   const state = controller.getConfig();
 
-  // 'tab' 与 'page' 都是宽布局：整页与播放器标签页用同一套 flex 列 + 自身滚动。
+  // 'page'（首页整页）与 'tab'（播放页面板标签页）都带标题、都分栏。面板标签页只有约 336px 宽、
+  // 高度随内容，滚动由宿主面板的滚动容器负责，所以它不给自己设高度（吸顶导航也以那个容器为基准）。
   const wide = variant === 'tab' || variant === 'page';
   const root = el('div', wide
     ? {
       display: 'flex',
       flexDirection: 'column',
       gap: '12px',
-      height: '100%',
-      overflowY: 'auto',
+      ...(variant === 'page' ? { height: '100%', overflowY: 'auto' } : {}),
       padding: variant === 'page' ? '22px 26px 40px' : '14px 16px',
       boxSizing: 'border-box',
       fontFamily: TOKENS.font,
@@ -99,9 +104,9 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
   let renderedSignature = configSignature(state);
   const cleanups = [];
 
-  // 整页改成「导航栏 + 单栏内容」：所有区块先挂到 contentHost，最后由下面的分栏逻辑
+  // 整页与面板标签页都是「导航栏 + 单栏内容」：所有区块先挂到 contentHost，最后由下面的分栏逻辑
   // 分别搬进各自那一栏。设置面板（variant=section）不分栏，contentHost 直接就是 root。
-  const paged = variant === 'page';
+  const paged = variant === 'page' || variant === 'tab';
   const contentHost = paged
     ? el('div', { display: 'flex', flexDirection: 'column', gap: '12px' })
     : root;
@@ -118,19 +123,42 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
   }, 150);
   cleanups.push(() => persistNumber.cancel());
 
+  /** 当前选中的分栏 id：分栏导航建好后有值，标题旁的「在首页打开」靠它让整页开在同一栏。 */
+  let activeCategory = null;
   if (wide) {
-    root.append(
-      el('div', { display: 'flex', flexDirection: 'column', gap: '2px' },
-        el('div', { fontSize: variant === 'page' ? '20px' : '14px', fontWeight: '600' }, t('panel.title')),
-        el('div', { fontSize: '11px', opacity: TOKENS.muted }, t('panel.subtitle'))),
-    );
+    const title = el('div', { fontSize: variant === 'page' ? '20px' : '14px', fontWeight: '600' }, t('panel.title'));
+    const subtitle = el('div', { fontSize: '11px', opacity: TOKENS.muted },
+      t(variant === 'page' ? 'panel.subtitle' : 'panel.subtitleCompact'));
+    if (variant === 'page') {
+      root.append(el('div', { display: 'flex', flexDirection: 'column', gap: '2px' }, title, subtitle));
+    } else {
+      // 面板里地方窄：编排、导入导出这些在整页做更顺手，标题旁给一个直达整页的入口。
+      const openHomePageButton = createButton({
+        label: t('panel.openHomePage'),
+        onClick: () => {
+          if (activeCategory) lastPageCategory = activeCategory;
+          try {
+            folium.ui.openHomeTab(HOME_TAB_ID);
+          } catch (error) {
+            toast(t('panel.openHomePageFailed'), 'error');
+            console.warn('[jes] could not open the home page tab', error);
+          }
+        },
+      });
+      openHomePageButton.style.flex = '0 0 auto';
+      root.append(
+        el('div', { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' },
+          title, openHomePageButton),
+        subtitle,
+      );
+    }
   }
 
-  // 整页顶部挂「手机遥控」：开关、二维码、配对码、设备列表都在这里。
+  // 整页与面板标签页顶部挂「手机遥控」：开关、二维码、配对码、设备列表都在这里。
   // 它自己管生命周期（轮询状态、倒计时），dispose 时一并收掉。
   let remoteSection = null;
   let togetherSection = null;
-  if (variant === 'page') {
+  if (paged) {
     remoteSection = createRemoteSection({ folium, t, toast });
     cleanups.push(() => remoteSection.dispose());
     contentHost.append(remoteSection.root);
@@ -144,7 +172,8 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
         console.warn('[jes] together bridge could not be created', error);
       }
     }
-    togetherSection = createTogetherSection({ folium, t, toast, bridge: togetherBridge });
+    // 面板标签页里这一块用紧凑布局（单列、标题缩小），规则在 together-style.mjs 的 .is-compact 下。
+    togetherSection = createTogetherSection({ folium, t, toast, bridge: togetherBridge, compact: variant === 'tab' });
     cleanups.push(() => togetherSection.dispose());
     contentHost.append(togetherSection.root);
   } else {
@@ -522,9 +551,9 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
 
   // ---------------------------------------------------------------- 分栏导航
   //
-  // 整页内容很长：遥控、同意、开关、歌词同步、三套编排、Steam、预设、导入导出、诊断。
-  // 顶部给一条导航栏，点哪一栏下面就**只显示那一栏**——一屏看完一类设置，不用一路往下滚。
-  // 上次停留的栏记在模块级变量里，重开面板还停在原地。
+  // 整页和面板标签页的内容都很长：一起听、遥控、同意、开关、歌词同步、三套编排、Steam、预设、
+  // 导入导出、诊断。顶部给一条导航栏，点哪一栏下面就**只显示那一栏**——一屏看完一类设置，不用一路往下滚。
+  // 上次停留的栏记在模块级变量里，重开还停在原地；整页与面板标签页各记各的。
   if (paged) {
     if (remoteSection) {
       const groups = [
@@ -538,11 +567,15 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
         { id: 'more', label: t('category.more'), nodes: [presetSection.root, ioSection.root, diagnosticsSection.root] },
       ];
 
-      // 上次停留的栏可能在这次版本里被移除了（比如旧的分类改名）：退回「遥控」，没有就用第一栏。
+      // 上次停留的栏可能在这次版本里被移除了（比如旧的分类改名）：退回默认栏（整页「遥控」、
+      // 面板标签页「一起听」），没有就用第一栏。
+      const inTab = variant === 'tab';
+      const defaultCategory = inTab ? 'together' : 'remote';
       const groupIds = groups.map((group) => group.id);
-      if (!groupIds.includes(lastPageCategory)) {
-        lastPageCategory = groupIds.includes('remote') ? 'remote' : groupIds[0];
-      }
+      const remembered = inTab ? lastTabCategory : lastPageCategory;
+      const initialCategory = groupIds.includes(remembered)
+        ? remembered
+        : (groupIds.includes(defaultCategory) ? defaultCategory : groupIds[0]);
 
       // 每栏一个 pane：append 会把节点从 contentHost 里搬过来（同一节点只会存在于一处）。
       const panes = new Map();
@@ -559,11 +592,19 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
         });
       };
 
+      /** 记住停留的栏：整页与面板标签页各记各的，互不覆盖。 */
+      const rememberCategory = (id) => {
+        activeCategory = id;
+        if (inTab) lastTabCategory = id;
+        else lastPageCategory = id;
+      };
+
       const sectionNav = createSectionNav({
         items: groups.map(({ id, label }) => ({ id, label })),
-        initialId: lastPageCategory,
+        initialId: initialCategory,
+        compact: inTab,
         onSelect: (id) => {
-          lastPageCategory = id;
+          rememberCategory(id);
           applyPane(id);
           // 换栏回到顶部：上一栏滚到一半的位置不该带进下一栏。
           root.scrollTop = 0;
@@ -572,7 +613,7 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
       cleanups.push(() => sectionNav.dispose());
 
       applyPane(sectionNav.activeId);
-      lastPageCategory = sectionNav.activeId;
+      rememberCategory(sectionNav.activeId);
       root.append(sectionNav.root);
     }
     // 即使没有遥控区（降级形态），内容也要挂上去，否则整页是空的。

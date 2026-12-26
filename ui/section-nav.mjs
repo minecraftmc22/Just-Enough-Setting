@@ -26,13 +26,19 @@ const CHIP_BASE = {
   whiteSpace: 'nowrap',
 };
 
+/** 紧凑版（播放页右侧面板的标签页，只有约 300px 可用）：栏目多一点也能排在一行。 */
+const CHIP_COMPACT = {
+  padding: '4px 10px',
+};
+
 /**
  * @param {object} options
  * @param {Array<{id:string, label:string}>} options.items 分栏（第一项是默认栏）
  * @param {string|null} [options.initialId] 上次停留的栏；不在 items 里就退回第一栏
  * @param {(id:string)=>void} [options.onSelect] 用户点了某一栏
+ * @param {boolean} [options.compact] 栏目之间更紧：容器很窄时用
  */
-export const createSectionNav = ({ items, initialId = null, onSelect = null }) => {
+export const createSectionNav = ({ items, initialId = null, onSelect = null, compact = false }) => {
   const groups = (Array.isArray(items) ? items : []).filter((item) => item && item.id);
   if (!groups.length) {
     return { root: el('div'), activeId: null, setActive: () => {}, dispose: () => {} };
@@ -44,7 +50,7 @@ export const createSectionNav = ({ items, initialId = null, onSelect = null }) =
     zIndex: '3',
     display: 'flex',
     flexWrap: 'wrap',
-    gap: '6px',
+    gap: compact ? '4px' : '6px',
     alignItems: 'center',
     padding: '6px 0 8px',
     margin: '0 0 2px',
@@ -76,7 +82,7 @@ export const createSectionNav = ({ items, initialId = null, onSelect = null }) =
   };
 
   groups.forEach((item) => {
-    const chip = el('button', { ...CHIP_BASE }, item.label);
+    const chip = el('button', { ...CHIP_BASE, ...(compact ? CHIP_COMPACT : null) }, item.label);
     chip.type = 'button';
     chip.title = item.label;
     chip.setAttribute('role', 'tab');

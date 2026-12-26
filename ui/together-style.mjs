@@ -3,6 +3,45 @@
 //
 // 颜色跟随宿主主题（继承文字色 + --folium-accent），卡片 / 边框 / 输入底用半透明灰，
 // 明暗两套主题都可用。布局用网格和卡片，窄屏自动收成单列。
+//
+// 窄布局的同一套规则有两个出口：整页在窄窗口下由视口媒体查询触发；挂在播放页右侧面板标签页里时
+// 容器只有约 336px 宽、视口却很宽，媒体查询不会触发，所以根节点带 .is-compact 时再出一份。
+// 规则只写一遍，用下面的函数套上不同的选择器前缀。
+
+/** 窄布局第一档（视口 ≤900px / 紧凑版）：整块并排的两栏收成单列。 */
+const narrowRules = (scope) => `
+  ${scope} .jes-tg-lobby-grid,
+  ${scope} .jes-tg-room-columns,
+  ${scope} .jes-tg-dm-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+`;
+
+/** 窄布局第二档（视口 ≤680px / 紧凑版）：表单、搜索行收成单列，卡片内边距和房间头部收紧。 */
+const tightRules = (scope) => `
+  ${scope} .jes-tg-form-grid,
+  ${scope} .jes-tg-switch-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  ${scope} .jes-tg-search-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  ${scope} .jes-tg-search-row > button {
+    height: auto;
+  }
+  ${scope} .jes-tg-card {
+    padding: 12px !important;
+  }
+  ${scope} .jes-tg-room-hero {
+    flex-direction: column !important;
+  }
+  ${scope} .jes-tg-account-tools {
+    justify-content: flex-start;
+  }
+  ${scope} .jes-tg-create-playlist {
+    grid-template-columns: minmax(0, 1fr);
+  }
+`;
 
 export const TOGETHER_STYLE = `
 .jes-tg {
@@ -821,36 +860,39 @@ export const TOGETHER_STYLE = `
   line-height: 1.5;
 }
 
-/* ---------------------------------------------------------------- 响应式 */
-@media (max-width: 900px) {
-  .jes-tg .jes-tg-lobby-grid,
-  .jes-tg .jes-tg-room-columns,
-  .jes-tg .jes-tg-dm-layout {
-    grid-template-columns: minmax(0, 1fr);
-  }
+/* ---------------------------------------------------------------- 响应式：整页在窄窗口下 */
+@media (max-width: 900px) {${narrowRules('.jes-tg')}}
+@media (max-width: 680px) {${tightRules('.jes-tg')}}
+
+/* ---------------------------------------------------------------- 紧凑版：播放页右侧面板的标签页 */
+.jes-tg.is-compact {
+  max-width: none;
+  gap: 10px;
+  padding: 0 0 16px;
+  font-size: 12px;
 }
-@media (max-width: 680px) {
-  .jes-tg .jes-tg-form-grid,
-  .jes-tg .jes-tg-switch-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .jes-tg .jes-tg-search-row {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .jes-tg .jes-tg-search-row > button {
-    height: auto;
-  }
-  .jes-tg .jes-tg-card {
-    padding: 12px !important;
-  }
-  .jes-tg .jes-tg-room-hero {
-    flex-direction: column !important;
-  }
-  .jes-tg .jes-tg-account-tools {
-    justify-content: flex-start;
-  }
-  .jes-tg .jes-tg-create-playlist {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.jes-tg.is-compact .jes-tg-body {
+  gap: 10px;
 }
+.jes-tg.is-compact .jes-tg-header {
+  padding: 0;
+}
+.jes-tg.is-compact .jes-tg-title {
+  font-size: 15px;
+}
+/* 副标题说的都在首页整页里；面板里寸土寸金，只留标题与连接状态。 */
+.jes-tg.is-compact .jes-tg-subtitle {
+  display: none;
+}
+/* 面板本来就窄，登录卡与同意门不再限宽居中。 */
+.jes-tg.is-compact .jes-tg-auth-card,
+.jes-tg.is-compact .jes-tg-server-card,
+.jes-tg.is-compact .jes-tg-gate {
+  max-width: none;
+}
+.jes-tg.is-compact .jes-tg-gate {
+  padding: 12px 14px !important;
+}
+${narrowRules('.jes-tg.is-compact')}
+${tightRules('.jes-tg.is-compact')}
 `;

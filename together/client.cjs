@@ -126,11 +126,37 @@ const DEFAULT_DISCLAIMER = Object.freeze({
     ].join('\n'),
 });
 
-/** 归一化服务器地址：只收 http(s)://（也接受 ws(s)://），去掉尾部斜杠与 /ws 路径。 */
-function normalizeServerUrl(input) {
+/**
+ * 回环主机：只有这些地址允许明文 http:// / ws://（本机调试例外），其余地址一律走 HTTPS / WSS。
+ * URL 解析器会把 127.1 / 0177.0.0.1 这类写法归一成 127.0.0.1，把 IPv4 映射的 ::ffff:127.0.0.1
+ * 写成十六进制组 ::ffff:7f00:1；带主机名的（127.0.0.1.evil.test）或八位组越界的都不算。
+ */
+function isLoopbackHost(hostname) {
+    let host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+    if (mapped) {
+        const high = parseInt(mapped[1], 16);
+        const low = parseInt(mapped[2], 16);
+        host = `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+    }
+    if (host === 'localhost' || host === '::1') return true;
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (!v4) return false;
+    const octets = v4.slice(1).map(Number);
+    if (octets.some((part) => part > 255)) return false;
+    return octets[0] === 127;
+}
+
+/**
+ * 解析服务器地址，去掉尾部斜杠与 /ws 路径。返回 null 表示不是合法地址，否则：
+ *   { url, secure, loopback }。不带协议的输入一律按 HTTPS；显式的 http:// / ws:// 只有回环主机
+ *   才是允许的明文例外（loopback = true），非回环主机的明文地址由调用方拒绝（setServer）
+ *   或升级成 HTTPS（restore 读到旧版本存下的地址）。
+ */
+function parseServerUrl(input) {
     let text = String(input ?? '').trim();
     if (!text) return null;
-    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) text = `http://${text}`;
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) text = `https://${text}`;
     let parsed;
     try {
         parsed = new URL(text);
@@ -144,8 +170,75 @@ function normalizeServerUrl(input) {
     if (!parsed.hostname || parsed.username || parsed.password) return null;
     let pathname = parsed.pathname.replace(/\/+$/, '');
     if (/\/ws$/i.test(pathname)) pathname = pathname.slice(0, -3).replace(/\/+$/, '');
-    return `${proto}//${parsed.host}${pathname}`;
+    return {
+        url: `${proto}//${parsed.host}${pathname}`,
+        secure: proto === 'https:',
+        loopback: isLoopbackHost(parsed.hostname),
+    };
 }
+
+/** 可直接使用的服务器地址：HTTPS，或回环主机的明文地址；非回环主机的明文地址返回 null。 */
+function normalizeServerUrl(input) {
+    const parsed = parseServerUrl(input);
+    return parsed && (parsed.secure || parsed.loopback) ? parsed.url : null;
+}
+
+/** 两个网络出口（HTTP 请求、WS 握手）共用的闸：不是 HTTPS、也不是回环主机的明文地址，就不发。 */
+function isTransportAllowed(serverUrl) {
+    let parsed;
+    try {
+        parsed = new URL(String(serverUrl || ''));
+    } catch {
+        return false;
+    }
+    return parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname));
+}
+
+const insecureServerUrlError = () => ({
+    ok: false,
+    error: 'insecure-server-url',
+    message: 'Non-loopback servers must use https:// or wss://; plain http:// is only allowed for 127.0.0.1 / localhost / ::1',
+});
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 3;
+
+/**
+ * 跳转目标能不能跟：只跟同源的（同协议、主机、端口）。fetch 默认会把带密码 / token 的请求原样发往
+ * Location，包括降级成明文的 http:// 或另一个主机；这里只在同源之内放行，并按 fetch 的惯例决定
+ * 307 / 308 保留方法与正文、301 / 302 / 303 改成不带正文的 GET。返回 { path, keepBody }，不能跟返回 null。
+ */
+function resolveRedirect(status, location, requestUrl) {
+    if (!REDIRECT_STATUSES.has(status) || typeof location !== 'string' || !location) return null;
+    let current;
+    let next;
+    try {
+        current = new URL(requestUrl);
+        next = new URL(location, requestUrl);
+    } catch {
+        return null;
+    }
+    if (next.origin !== current.origin || next.username || next.password) return null;
+    return { path: `${next.pathname}${next.search}`, keepBody: status === 307 || status === 308 };
+}
+
+/** 跳转目标写进错误与日志时去掉查询串：Location 里可能带着服务器放进去的凭据。相对地址只留路径。 */
+const describeRedirectTarget = (location) => {
+    const text = String(location || '').trim();
+    if (!text) return 'an invalid address';
+    try {
+        const url = new URL(text);
+        return `${url.origin === 'null' ? '' : url.origin}${url.pathname}`;
+    } catch {
+        return text.split(/[?#]/)[0];
+    }
+};
+
+const redirectBlockedError = (target) => ({
+    ok: false,
+    error: 'redirect-blocked',
+    message: `Refused to follow a redirect to ${target || 'an invalid address'}; set the final address as the server URL`,
+});
 
 /** 由归一化后的 base 地址得到 ws(s)://.../ws 地址（token 加在查询串里）。 */
 function toWsUrl(serverUrl, token) {
@@ -464,6 +557,8 @@ function createTogetherClient({
     let autoRejoinInFlight = false;
     let pendingJoinCode = '';
     let lastExecResult = null;
+    // 恢复时把旧版本存下的明文地址升级成了 HTTPS：{ from, to }，只用于界面说明，换服务器就清掉。
+    let serverUpgrade = null;
 
     const waiters = new Map();
     const outgoingRequests = new Map();
@@ -594,6 +689,7 @@ function createTogetherClient({
             settings: { ...state.settings },
             lastError: state.lastError || '',
             rttMs: Number(state.rttMs) || 0,
+            serverUpgrade: serverUpgrade ? { ...serverUpgrade } : null,
         };
     };
 
@@ -718,6 +814,12 @@ function createTogetherClient({
 
     const connectWs = () => {
         if (disposed || !state.token || !wantConnection) return;
+        // 重连也过闸：非回环地址绝不用 ws:// 明文握手。
+        if (!isTransportAllowed(state.serverUrl)) {
+            state.lastError = 'insecure-server-url';
+            emitStatus();
+            return;
+        }
         if (ws && (ws.isOpen() || ws.getState() === 'connecting')) return;
         if (reconnectTimer) {
             clearTimeout(reconnectTimer);
@@ -1632,9 +1734,9 @@ function createTogetherClient({
     // ---------------------------------------------------------------- HTTP helper
 
     const httpRequest = async (method, path, { body, auth = true, timeoutMs = config.HTTP_TIMEOUT_MS, handleAuthError = true } = {}) => {
+        // 登录、注册、会话恢复与其余全部 HTTP 请求都从这里出去：非回环地址绝不用 http:// 明文发。
+        if (!isTransportAllowed(state.serverUrl)) return insecureServerUrlError();
         if (typeof fetch !== 'function') return { ok: false, error: 'network', message: 'fetch is not available' };
-        const url = `${state.serverUrl}${path}`;
-        const headers = { Accept: 'application/json' };
         let payload;
         if (body !== undefined) {
             try {
@@ -1642,14 +1744,39 @@ function createTogetherClient({
             } catch (error) {
                 return { ok: false, error: 'invalid-arguments', message: error?.message || 'Invalid request body' };
             }
-            headers['Content-Type'] = 'application/json';
         }
-        if (auth && state.token) headers.Authorization = `Bearer ${state.token}`;
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         timer.unref?.();
+        /** 发一跳。请求头在这里同步构造：logout 靠它在清掉本地状态之前就把 token 带出去。 */
+        const send = async (request) => {
+            const headers = { Accept: 'application/json' };
+            if (request.payload !== undefined) headers['Content-Type'] = 'application/json';
+            if (auth && state.token) headers.Authorization = `Bearer ${state.token}`;
+            return fetch(`${state.serverUrl}${request.path}`, {
+                method: request.method,
+                headers,
+                body: request.payload,
+                signal: controller.signal,
+                // 不让 fetch 自己跟跳转：它会把带密码 / token 的请求原样发往 Location，包括降级成明文的 http://。
+                redirect: 'manual',
+            });
+        };
         try {
-            const response = await fetch(url, { method, headers, body: payload, signal: controller.signal });
+            let request = { method, path, payload };
+            let response = await send(request);
+            for (let hop = 0; REDIRECT_STATUSES.has(response.status); hop += 1) {
+                const location = response.headers.get('location');
+                try { response.body?.cancel?.()?.catch?.(() => {}); } catch { /* 释放连接失败不影响判断 */ }
+                const next = resolveRedirect(response.status, location, `${state.serverUrl}${request.path}`);
+                if (!next || hop >= MAX_REDIRECTS) {
+                    log?.warn?.('[together] refused to follow a redirect', { target: describeRedirectTarget(location) });
+                    return redirectBlockedError(describeRedirectTarget(location));
+                }
+                // 只跟同源跳转：307 / 308 原样重发，301 / 302 / 303 按惯例改成不带正文的 GET。
+                request = next.keepBody ? { ...request, path: next.path } : { method: 'GET', path: next.path };
+                response = await send(request);
+            }
             let text = '';
             try { text = await response.text(); } catch { text = ''; }
             let data = null;
@@ -2806,12 +2933,16 @@ function createTogetherClient({
     const setServer = async (payload) => {
         await ready;
         const raw = typeof payload === 'string' ? payload : (isObject(payload) ? payload.url : '');
-        const normalized = normalizeServerUrl(raw);
-        if (!normalized) {
-            return { ok: false, error: 'invalid-arguments', message: 'Server URL must be http(s):// or ws(s)://' };
+        const parsed = parseServerUrl(raw);
+        if (!parsed) {
+            return { ok: false, error: 'invalid-arguments', message: 'Server URL must be a host name or an https:// / wss:// address' };
         }
+        // 非回环地址只收 HTTPS / WSS：明文地址在进入状态之前就拒绝，不改状态、不落盘、不发请求。
+        if (!parsed.secure && !parsed.loopback) return insecureServerUrlError();
+        const normalized = parsed.url;
         const changed = normalized !== state.serverUrl;
         state.serverUrl = normalized;
+        if (changed) serverUpgrade = null;
         await storageSet(KEYS.server, normalized);
         if (!changed) {
             state.lastError = '';
@@ -2837,19 +2968,46 @@ function createTogetherClient({
 
     // ---------------------------------------------------------------- restore / bootstrap
 
+    /**
+     * 旧版本把不带协议的地址补成 http:// 原样保存，恢复时在这里升级成 HTTPS：主机、端口、路径都保留
+     * （写了 :80 的地址在解析时就已经省略端口，升级后自然走 HTTPS 的默认端口），会话 token 保留 ——
+     * 它从这一刻起只走加密连接。同意记录按 serverUrl 归属，跟着改到新地址，一次安全迁移不该逼用户
+     * 重新同意三份文件；文档版本仍由门禁照常比对。
+     */
+    const upgradeLegacyServer = async (legacy, storedConsent) => {
+        const target = new URL(legacy.url);
+        target.protocol = 'https:';
+        const upgraded = `${target.protocol}//${target.host}${target.pathname.replace(/\/+$/, '')}`;
+        state.serverUrl = upgraded;
+        serverUpgrade = { from: legacy.url, to: upgraded };
+        const writes = [storageSet(KEYS.server, upgraded)];
+        if (normalizeStoredConsent(storedConsent)?.serverUrl === legacy.url) {
+            writes.push(storageSet(KEYS.consent, { ...storedConsent, serverUrl: upgraded }));
+        }
+        await Promise.all(writes);
+        log?.warn?.('[together] saved server address upgraded to HTTPS', serverUpgrade);
+    };
+
     const restore = async () => {
-        const [storedServer, storedSession, storedLastRoom, storedAutoRejoin, storedOffset, storedSound] = await Promise.all([
+        const [storedServer, storedSession, storedLastRoom, storedAutoRejoin, storedOffset, storedSound, storedConsent] = await Promise.all([
             storageGet(KEYS.server),
             storageGet(KEYS.session),
             storageGet(KEYS.lastRoom),
             storageGet(KEYS.autoRejoin),
             storageGet(KEYS.offset),
             storageGet(KEYS.sound),
+            storageGet(KEYS.consent),
         ]);
         if (disposed) return;
-        if (typeof storedServer === 'string') {
+        if (typeof storedServer === 'string' && storedServer.trim()) {
             const normalized = normalizeServerUrl(storedServer);
-            if (normalized) state.serverUrl = normalized;
+            if (normalized) {
+                state.serverUrl = normalized;
+            } else {
+                // 已保存的旧地址也要过闸：能解析但不是 HTTPS、也不是回环主机的明文地址，升级后再用。
+                const legacy = parseServerUrl(storedServer);
+                if (legacy) await upgradeLegacyServer(legacy, storedConsent);
+            }
         }
         if (typeof storedSession === 'string' && storedSession) {
             state.token = storedSession;
@@ -2978,4 +3136,12 @@ function createTogetherClient({
     };
 }
 
-module.exports = { createTogetherClient, normalizeServerUrl, toWsUrl };
+module.exports = {
+    createTogetherClient,
+    normalizeServerUrl,
+    parseServerUrl,
+    toWsUrl,
+    isLoopbackHost,
+    isTransportAllowed,
+    resolveRedirect,
+};

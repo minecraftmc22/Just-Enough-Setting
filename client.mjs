@@ -30,7 +30,7 @@
 // `file://` 下 `search` 为空字符串，等价于普通相对导入。
 const VERSION = new URL(import.meta.url).search;
 
-const { PRESETS, SETTINGS_SCHEMA, HOME_TAB_ID } = await import(`./lib/config.mjs${VERSION}`);
+const { PRESETS, SETTINGS_SCHEMA, HOME_TAB_ID, PANEL_TAB_ID } = await import(`./lib/config.mjs${VERSION}`);
 const { createController } = await import(`./lib/controller.mjs${VERSION}`);
 const { createTranslator, pickLabel } = await import(`./lib/i18n.mjs${VERSION}`);
 const { createPanelMount } = await import(`./ui/panel.mjs${VERSION}`);
@@ -113,6 +113,22 @@ export default function activate(folium) {
     mount: withThemeProbe(createPanelMount({ folium, controller, variant: 'page' })),
   });
 
+  // 播放页右侧面板里的标签页（v1.9.5）：和首页整页同一套分栏界面，收窄成一列，打开默认停在「一起听」。
+  // 宿主把它排在面板标签行的末尾；正文是模组自己的容器（约 336px 宽，滚动由宿主的面板负责）。
+  // 这是 v1.4 之前的挂法，注册表一直都在；没有它的宿主只记一条日志，首页整页照常可用。
+  let panelTabRegistered = false;
+  try {
+    folium.registries.playerPanelTabs.register({
+      id: PANEL_TAB_ID,
+      label: { 'zh-CN': 'JES', en: 'JES' },
+      icon: 'users',
+      mount: withThemeProbe(createPanelMount({ folium, controller, variant: 'tab' })),
+    });
+    panelTabRegistered = true;
+  } catch (error) {
+    folium.log.warn('player panel tab is unavailable; JES stays reachable from the home page', error);
+  }
+
   // 播放页上的诊断层。这个层始终注册，因为它是宿主歌词时钟的探针——
   // 只在播放页上，模组才能拿到与页面完全一致的歌词时钟和行号（见 lib/clock.mjs）；
   // HUD 开关只决定画不画那半透明的浮层。拿不到 stageLayers（清单没声明这个权限的旧宿主）时
@@ -146,6 +162,21 @@ export default function activate(folium) {
       return { message: t()('message.panelOpened') };
     },
   });
+
+  // 只有标签页真注册上了才给这条命令：openPlayerPanel 只切面板的标签，不会切到播放页，所以先导航。
+  if (panelTabRegistered) {
+    commands.register({
+      id: 'open-player-tab',
+      label: { 'zh-CN': '在播放页面板里打开 JES', en: 'Open JES in the player panel' },
+      description: { 'zh-CN': '切到播放页，在右侧面板里打开 JES：一起听、手机遥控、系统媒体与 Steam 等设置。', en: 'Switch to the player and open JES in the side panel: Listen Together, phone remote, system media, Steam and more.' },
+      keywords: ['一起听', 'listen together', 'jes', 'player panel', 'side panel', '面板', '播放页', '遥控'],
+      run: () => {
+        folium.ui.navigate('player');
+        folium.ui.openPlayerPanel(PANEL_TAB_ID);
+        return { message: t()('message.playerTabOpened') };
+      },
+    });
+  }
 
   commands.register({
     id: 'apply-preset',

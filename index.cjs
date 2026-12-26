@@ -351,6 +351,7 @@ module.exports = function activate(api) {
     settings: { autoRejoin: true, offsetSeconds: 0, soundEnabled: true },
     lastError: String(reason || 'unavailable'),
     rttMs: 0,
+    serverUpgrade: null,
   });
 
   let together = null;

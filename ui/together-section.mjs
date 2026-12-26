@@ -38,7 +38,7 @@ const ERROR_CODES = new Set([
   'lyrics-not-found',
   'not-admin', 'ip-not-allowed', 'admin-protected',
   'network', 'timeout', 'disconnected', 'invalid-response', 'http-error', 'internal',
-  'server-changed', 'invalid-server-url',
+  'server-changed', 'invalid-server-url', 'insecure-server-url', 'redirect-blocked',
 ]);
 
 const toInt = (value, fallback = 0) => {
@@ -77,17 +77,59 @@ const formatClock = (value) => {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 };
 
+/** 回环主机：与主进程 together/client.cjs 的 isLoopbackHost 同判 —— 只有这些地址允许明文（本机调试例外）。 */
 const isLoopbackHost = (hostname) => {
-  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
-  return host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1' || /^127\./.test(host);
+  let host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (mapped) {
+    const high = parseInt(mapped[1], 16);
+    const low = parseInt(mapped[2], 16);
+    host = `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+  }
+  if (host === 'localhost' || host === '::1') return true;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  return Boolean(v4) && v4.slice(1).every((part) => Number(part) <= 255) && v4[1] === '127';
 };
 
-const isInsecureRemoteUrl = (raw) => {
+/**
+ * 服务器地址输入的分类，与主进程的 parseServerUrl 同判（together 检查逐条对照）：
+ *   invalid  —— 不是地址；
+ *   insecure —— 非回环主机的显式 http:// / ws://，主进程会拒绝，不会建立明文连接；
+ *   loopback —— 回环主机的显式明文，本机调试例外；
+ *   secure   —— https://，或不带协议（默认按 HTTPS 连接）。
+ * 这里只决定提示文字，真正的拦截在主进程。
+ */
+export const describeServerInput = (raw) => {
+  let text = String(raw || '').trim();
+  if (!text) return { kind: 'invalid', explicit: false, loopback: false, url: '' };
+  const explicit = /^[a-z][a-z0-9+.-]*:\/\//i.test(text);
+  if (!explicit) text = `https://${text}`;
+  let url;
+  try { url = new URL(text); } catch { return { kind: 'invalid', explicit, loopback: false, url: '' }; }
+  let proto = url.protocol.toLowerCase();
+  if (proto === 'ws:') proto = 'http:';
+  else if (proto === 'wss:') proto = 'https:';
+  if ((proto !== 'http:' && proto !== 'https:') || !url.hostname || url.username || url.password) {
+    return { kind: 'invalid', explicit, loopback: false, url: '' };
+  }
+  const loopback = isLoopbackHost(url.hostname);
+  const kind = proto === 'https:' ? 'secure' : (loopback ? 'loopback' : 'insecure');
+  return { kind, explicit, loopback, url: `${proto}//${url.host}` };
+};
+
+/**
+ * 邀请链接指向的服务器：非回环主机的明文 http 一律改按 https 连接，主机、端口、路径都保留
+ * （与主进程迁移旧地址同一规则）。http(s) 链接取的是 origin，canopy:// 链接的 server 参数可以带路径。
+ */
+const secureServerTarget = (server) => {
+  const text = String(server || '').trim().replace(/\/+$/, '');
+  if (describeServerInput(server).kind !== 'insecure') return text;
   try {
-    const url = new URL(String(raw || '').trim());
-    return url.protocol === 'http:' && !isLoopbackHost(url.hostname);
+    const url = new URL(text);
+    url.protocol = 'https:';
+    return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, '')}`;
   } catch {
-    return false;
+    return describeServerInput(server).url.replace(/^http:/, 'https:');
   }
 };
 
@@ -169,11 +211,22 @@ const createCard = (...children) => {
 /** 卡片标题文本。 */
 const createCardTitle = (text) => addClass(el('div', null, text), 'jes-tg-card-title');
 
-export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
+/**
+ * @param {object} options
+ * @param {object} options.folium 宿主给的 folium（rpc / ui / playback）
+ * @param {(key:string, params?:object)=>string} options.t 翻译函数
+ * @param {(message:string, type?:string)=>void} options.toast
+ * @param {object|null} [options.bridge] 渲染桥（lib/together-bridge.mjs 的单例），没有时只显示状态
+ * @param {boolean} [options.compact] 紧凑布局：挂在播放页右侧面板的标签页里（约 336px 宽）时用，
+ *   根节点加 .is-compact，规则在 together-style.mjs；首页整页不传。
+ */
+export const createTogetherSection = ({ folium, t, toast, bridge = null, compact = false }) => {
   const root = el('section');
   addClass(root, 'jes-tg');
+  if (compact) addClass(root, 'is-compact');
   root.style.width = '100%';
-  root.style.maxWidth = '1100px';
+  // 紧凑版写在样式表里会被这行内联的 max-width 盖掉，所以在这里直接放开。
+  root.style.maxWidth = compact ? 'none' : '1100px';
   root.style.margin = '0 auto';
   root.style.boxSizing = 'border-box';
   const styleNode = el('style', null, TOGETHER_STYLE);
@@ -492,14 +545,39 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
   };
 
   // ---------------------------------------------------------------- 未登录
+  const SERVER_HINT_TONES = Object.freeze({
+    insecure: Object.freeze({ border: '1px solid rgba(229, 72, 77, 0.6)', background: 'rgba(229, 72, 77, 0.12)', color: '#c92a2a' }),
+    notice: Object.freeze({ border: '1px solid rgba(226, 163, 54, 0.55)', background: 'rgba(226, 163, 54, 0.12)', color: '#c98a1a' }),
+  });
   const createServerEditor = () => {
     let dirty = false;
+    // 输入时跟着变的提示：被拦下的明文地址（红）、本机调试例外 / 默认按 HTTPS（黄）。
     const warning = el('div', {
       display: 'none', fontSize: '11px', lineHeight: '1.5', padding: '5px 7px', borderRadius: '8px',
-      border: '1px solid rgba(226, 163, 54, 0.55)', background: 'rgba(226, 163, 54, 0.12)', color: '#c98a1a',
-    }, t('together.auth.insecureWarning'));
+      ...SERVER_HINT_TONES.notice,
+    }, '');
+    // 旧版本保存的明文地址被主进程升级成 HTTPS 后的说明（status.serverUpgrade），换服务器即消失。
+    const upgradeNotice = addClass(el('div', {
+      display: 'none', fontSize: '11px', lineHeight: '1.5', padding: '5px 7px', borderRadius: '8px',
+      border: TOKENS.border, background: TOKENS.softer,
+    }, ''), 'jes-tg-server-upgrade');
     const updateWarning = (value) => {
-      warning.style.display = isInsecureRemoteUrl(value) ? 'block' : 'none';
+      const described = describeServerInput(value);
+      let text = '';
+      let tone = SERVER_HINT_TONES.notice;
+      if (described.kind === 'insecure') {
+        text = t('together.auth.insecureBlocked');
+        tone = SERVER_HINT_TONES.insecure;
+      } else if (described.kind === 'loopback') {
+        text = t('together.auth.loopbackDebug');
+      } else if (described.kind === 'secure' && !described.explicit) {
+        text = t('together.auth.httpsDefault', { url: described.url });
+      }
+      setText(warning, text);
+      warning.style.display = text ? 'block' : 'none';
+      warning.style.border = tone.border;
+      warning.style.background = tone.background;
+      warning.style.color = tone.color;
     };
     const input = createTextInput({
       label: t('together.auth.serverUrl'),
@@ -514,13 +592,18 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     const hint = el('div', { fontSize: '11px', opacity: TOKENS.muted, lineHeight: '1.45' }, '');
     const button = addClass(createButton({ label: t('together.auth.saveServer'), onClick: () => { void save(); } }), 'jes-tg-primary');
     const save = async () => {
-      const url = String(input.value || '').trim().replace(/\/+$/, '');
-      if (!/^https?:\/\/\S+$/i.test(url)) {
+      const described = describeServerInput(input.value);
+      if (described.kind === 'invalid') {
         toast(t('together.auth.serverInvalid'), 'error');
         return false;
       }
+      if (described.kind === 'insecure') {
+        // 主进程同样会拒绝（insecure-server-url）；地址还没离开界面就直接说明原因。
+        toast(t('together.error.insecure-server-url'), 'error');
+        return false;
+      }
       button.disabled = true;
-      const result = await rpc('together.setServer', { url });
+      const result = await rpc('together.setServer', { url: String(input.value || '').trim().replace(/\/+$/, '') });
       button.disabled = false;
       if (disposed) return false;
       if (isFailure(result)) {
@@ -536,6 +619,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     const root = addClass(el('div', { display: 'flex', flexDirection: 'column', gap: '8px' },
       input.root,
       warning,
+      upgradeNotice,
       makeButtonRow(button),
       hint), 'jes-tg-server-editor');
     return {
@@ -548,6 +632,12 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
         setText(hint, defaultUrl ? t('together.auth.defaultServer', { url: defaultUrl }) : '');
         if (!dirty && !isFocusedNode(input.input)) input.setValue(serverUrl);
         updateWarning(input.value);
+        const upgrade = status.serverUpgrade;
+        const upgradeText = upgrade?.from && upgrade?.to
+          ? t('together.auth.upgradedNotice', { from: String(upgrade.from), to: String(upgrade.to) })
+          : '';
+        setText(upgradeNotice, upgradeText);
+        upgradeNotice.style.display = upgradeText ? 'block' : 'none';
       },
       save,
     };
@@ -1127,7 +1217,14 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     setText(profileName, nickname);
     setText(profileHandle, username ? `@${username}` : '');
     const serverUrl = String(status?.serverUrl || status?.defaultServerUrl || '');
-    setText(profileServerSummary, serverUrl ? `${t('together.profile.server')} · ${serverUrl}` : t('together.profile.server'));
+    // 明文只可能是回环主机（本机调试例外），在服务器一行里标出来。
+    const plainLoopback = describeServerInput(serverUrl).kind === 'loopback';
+    setText(
+      profileServerSummary,
+      serverUrl
+        ? `${t('together.profile.server')} · ${serverUrl}${plainLoopback ? ` · ${t('together.auth.transportLoopback')}` : ''}`
+        : t('together.profile.server'),
+    );
     const displayName = String(me.nickname || me.username || '');
     setText(profileEditorSummary, displayName ? `${t('together.profile.edit')} · ${displayName}` : t('together.profile.edit'));
     renderAvatar(me);
@@ -1586,7 +1683,7 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
     }
     if (parsed.server) {
       const current = String(status?.serverUrl || '').replace(/\/+$/, '');
-      const target = String(parsed.server).replace(/\/+$/, '');
+      const target = secureServerTarget(parsed.server);
       if (target && target !== current) {
         const saved = await rpc('together.setServer', { url: target });
         if (isFailure(saved)) {
@@ -4131,6 +4228,11 @@ export const createTogetherSection = ({ folium, t, toast, bridge = null }) => {
       [t('together.diagnostics.connection'), String(payload.connection?.state || 'disconnected')],
       [t('together.diagnostics.reconnect'), String(Number(payload.connection?.reconnectCount) || 0)],
       [t('together.diagnostics.server'), payload.serverUrl || none],
+      [t('together.diagnostics.transport'), (() => {
+        const transport = describeServerInput(payload.serverUrl).kind;
+        if (transport === 'loopback') return t('together.diagnostics.transportLoopback');
+        return transport === 'secure' ? t('together.diagnostics.transportSecure') : none;
+      })()],
       [t('together.diagnostics.userId'), payload.user?.id || none],
       [t('together.diagnostics.username'), payload.user?.username || none],
       [t('together.diagnostics.role'), payload.room
