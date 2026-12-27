@@ -27,6 +27,68 @@ const { pairPageHtml } = require('./pair-page.cjs');
 const ws = require('./ws.cjs');
 
 const JSON_TYPE = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
+const COVER_PROXY_TIMEOUT_MS = 8000;
+const COVER_MAX_BYTES = 8 * 1024 * 1024;
+
+/** 取消响应体并吞掉取消 Promise 的拒绝（流可能已关闭 / 已锁）。 */
+const cancelBody = (value) => {
+  try {
+    const pending = value?.cancel?.();
+    if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+  } catch { /* 已取消 */ }
+};
+
+/** 按流累计封面字节数，超过上限立即取消流，避免先完整读进内存再判断。 */
+const readCoverBytes = async (upstream, controller, maxBytes = COVER_MAX_BYTES) => {
+  const chunks = [];
+  let total = 0;
+  const append = (value) => {
+    if (!value) return;
+    const size = typeof value.byteLength === 'number' ? value.byteLength : (Number(value.length) || 0);
+    if (size <= 0) return;
+    if (total + size > maxBytes) {
+      const error = new Error('image too large');
+      error.tooLarge = true;
+      throw error;
+    }
+    chunks.push(Buffer.isBuffer(value) ? value : Buffer.from(value));
+    total += size;
+  };
+  const body = upstream.body;
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        try {
+          append(value);
+        } catch (error) {
+          try {
+            const pending = reader.cancel();
+            if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+          } catch { /* 已取消 */ }
+          controller.abort();
+          throw error;
+        }
+      }
+    } finally {
+      try { reader.releaseLock?.(); } catch { /* 忽略 */ }
+    }
+    return Buffer.concat(chunks, total);
+  }
+  if (body && typeof body[Symbol.asyncIterator] === 'function') {
+    try {
+      for await (const value of body) append(value);
+    } catch (error) {
+      try { body.destroy?.(); } catch { /* 已取消 */ }
+      controller.abort();
+      throw error;
+    }
+    return Buffer.concat(chunks, total);
+  }
+  return Buffer.alloc(0);
+};
 
 const sendJson = (res, status, body) => {
   const data = Buffer.from(JSON.stringify(body), 'utf8');
@@ -787,18 +849,40 @@ function createRemoteServer({
         sendJson(res, 403, { ok: false, error: 'cover-not-current' });
         return;
       }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), COVER_PROXY_TIMEOUT_MS);
+      timer.unref?.();
+      let upstream = null;
       try {
-        const upstream = await fetch(target, { signal: AbortSignal.timeout(8000) });
+        // 不自动跟跳转：Location 可能指向白名单之外（内网 / 云元数据等），只代理明确允许的地址。
+        upstream = await fetch(target, { signal: controller.signal, redirect: 'manual' });
+        if (upstream.redirected || (upstream.status >= 300 && upstream.status < 400)) {
+          cancelBody(upstream.body);
+          throw new Error('upstream redirect refused');
+        }
         if (!upstream.ok) throw new Error(`upstream ${upstream.status}`);
         const type = upstream.headers.get('content-type') || 'image/jpeg';
-        if (!/^image\//i.test(type)) throw new Error('not an image');
-        const buf = Buffer.from(await upstream.arrayBuffer());
-        if (buf.length > 8 * 1024 * 1024) throw new Error('image too large');
+        if (!/^image\//i.test(type)) {
+          cancelBody(upstream.body);
+          throw new Error('not an image');
+        }
+        const declared = Number(upstream.headers.get('content-length'));
+        if (Number.isFinite(declared) && declared > COVER_MAX_BYTES) {
+          cancelBody(upstream.body);
+          controller.abort();
+          throw new Error('image too large');
+        }
+        const buf = await readCoverBytes(upstream, controller);
+        if (buf.length > COVER_MAX_BYTES) throw new Error('image too large');
         res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=3600', 'Content-Length': buf.length });
         res.end(buf);
       } catch (error) {
+        controller.abort();
+        cancelBody(upstream?.body);
         log?.warn?.('remote cover proxy failed', error);
         sendJson(res, 502, { ok: false, error: 'cover-unavailable' });
+      } finally {
+        clearTimeout(timer);
       }
       return;
     }

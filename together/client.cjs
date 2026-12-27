@@ -1,7 +1,8 @@
 // mods/Just-Enough-Setting/together/client.cjs
 // Listen Together 主进程客户端：持有 Canopy-Server 的 HTTP/WS 连接与权威快照缓存。
 //
-// - 身份凭据只把 token 写进 api.storage 的 together.session.v1；密码不落盘、不写日志。
+// - 身份凭据只把 token 与规范化后的服务器地址一起写进 api.storage 的 together.session.v1；密码不落盘、不写日志。
+// - 恢复与每次发送前都核对 token 绑定的服务器地址；来源不明或不匹配时丢弃会话并要求重新登录。
 // - HTTP 负责账号、好友、公开房间、歌单、历史等 CRUD；房间内实时动作走 WS。
 // - 每个服务端帧更新本地缓存，再以 together.event 推给渲染进程（单条 < 60KB），
 //   同时把房间视图交给 onRemoteFrame 供手机遥控转发（remote.ingest）。
@@ -252,6 +253,19 @@ function toWsUrl(serverUrl, token) {
 }
 
 const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+/**
+ * 解析持久化的会话记录：token 必须与规范化后的服务器地址一起保存。
+ * 旧版只存裸 token（或缺少 serverUrl）无法确认来源，返回 null 要求重新登录。
+ */
+function parseStoredSessionRecord(value) {
+    if (!isObject(value)) return null;
+    const token = typeof value.token === 'string' ? value.token : '';
+    if (!token || typeof value.serverUrl !== 'string') return null;
+    const serverUrl = normalizeServerUrl(value.serverUrl);
+    if (!serverUrl) return null;
+    return { token, serverUrl };
+}
 const jsonBytes = (value) => {
     try {
         return Buffer.byteLength(JSON.stringify(value), 'utf8');
@@ -525,6 +539,8 @@ function createTogetherClient({
     const state = {
         serverUrl: defaultServerUrl,
         token: '',
+        // 当前 token 绑定的规范化服务器地址；为空或与 serverUrl 不一致时必须重新登录。
+        sessionServerUrl: '',
         user: null,
         friends: [],
         friendRequests: { incoming: [], outgoing: [] },
@@ -548,6 +564,11 @@ function createTogetherClient({
     let ready = Promise.resolve();
     let disposed = false;
     let wantConnection = false;
+    /** 会话因来源不明 / 地址不匹配 / 被吊销而作废后，登录前不要再发需要身份的请求。 */
+    let requiresRelogin = false;
+    /** 每次切服务器 / 退出 / 停用递增，让旧请求与晚回的响应作废。 */
+    let transportEpoch = 0;
+    const activeHttpControllers = new Set();
     let ws = null;
     let reconnectTimer = null;
     let pingTimer = null;
@@ -587,6 +608,22 @@ function createTogetherClient({
         try { await storageApi.delete(key); } catch (error) {
             log?.warn?.('[together] could not clear local state', error);
         }
+    };
+
+    /** 当前会话是否确实归属于当前服务器地址（恢复与每次发送前都核对）。 */
+    const sessionBoundToServer = () => Boolean(
+        state.token
+        && state.sessionServerUrl
+        && state.sessionServerUrl === state.serverUrl
+        && isTransportAllowed(state.serverUrl),
+    );
+
+    /** 取消所有在途 HTTP 请求：切服务器 / 登出 / 停用前先把旧会话的请求停掉。 */
+    const abortActiveHttp = () => {
+        for (const controller of [...activeHttpControllers]) {
+            try { controller.abort(); } catch { /* 已结束 */ }
+        }
+        activeHttpControllers.clear();
     };
 
     // ---------------------------------------------------------------- events / status
@@ -768,6 +805,7 @@ function createTogetherClient({
 
     const sendWsFrame = (frame) => {
         if (!ws || !ws.isOpen()) return false;
+        if (!state.token || !sessionBoundToServer()) return false;
         try { return ws.send(JSON.stringify(frame)); } catch { return false; }
     };
 
@@ -814,6 +852,10 @@ function createTogetherClient({
 
     const connectWs = () => {
         if (disposed || !state.token || !wantConnection) return;
+        if (!sessionBoundToServer()) {
+            dropUnboundSession();
+            return;
+        }
         // 重连也过闸：非回环地址绝不用 ws:// 明文握手。
         if (!isTransportAllowed(state.serverUrl)) {
             state.lastError = 'insecure-server-url';
@@ -848,6 +890,10 @@ function createTogetherClient({
 
     const scheduleReconnect = () => {
         if (disposed || !wantConnection || !state.token) return;
+        if (!sessionBoundToServer()) {
+            dropUnboundSession();
+            return;
+        }
         if (reconnectTimer) return;
         const delay = reconnectDelay;
         reconnectDelay = Math.min(reconnectDelay * 2, config.RECONNECT_MAX_MS);
@@ -1127,6 +1173,7 @@ function createTogetherClient({
 
     const clearSessionCaches = () => {
         state.token = '';
+        state.sessionServerUrl = '';
         state.user = null;
         state.friends = [];
         state.friendRequests = { incoming: [], outgoing: [] };
@@ -1149,6 +1196,9 @@ function createTogetherClient({
     };
 
     const handleAuthInvalid = (reason, message = '') => {
+        requiresRelogin = true;
+        transportEpoch += 1;
+        abortActiveHttp();
         const hadRoom = Boolean(state.room);
         wantConnection = false;
         failAllWaiters(reason, message);
@@ -1162,6 +1212,12 @@ function createTogetherClient({
         emitRemoteRoom();
         announceSession(false, { reason, ...(message ? { message } : {}) }, true);
         emitStatus();
+    };
+
+    /** 会话与当前服务器不匹配 / 来源不明：不发送旧 token，直接要求重新登录。 */
+    const dropUnboundSession = () => {
+        log?.warn?.('[together] session is not bound to the current server; sign-in required');
+        handleAuthInvalid('server-changed', '');
     };
 
     const applyRoomSnapshot = (frame) => {
@@ -1736,7 +1792,22 @@ function createTogetherClient({
     const httpRequest = async (method, path, { body, auth = true, timeoutMs = config.HTTP_TIMEOUT_MS, handleAuthError = true } = {}) => {
         // 登录、注册、会话恢复与其余全部 HTTP 请求都从这里出去：非回环地址绝不用 http:// 明文发。
         if (!isTransportAllowed(state.serverUrl)) return insecureServerUrlError();
+        if (auth && state.token && !sessionBoundToServer()) {
+            dropUnboundSession();
+            return { ok: false, error: 'server-changed', message: 'Server changed — sign in again' };
+        }
+        if (auth && !state.token && requiresRelogin) {
+            return { ok: false, error: 'server-changed', message: 'Server changed — sign in again' };
+        }
         if (typeof fetch !== 'function') return { ok: false, error: 'network', message: 'fetch is not available' };
+        const myEpoch = transportEpoch;
+        const myServer = state.serverUrl;
+        const staleRequest = () => disposed || myEpoch !== transportEpoch || myServer !== state.serverUrl;
+        const cancelledRequest = (code, message) => {
+            const error = new Error(message);
+            error.code = code;
+            return error;
+        };
         let payload;
         if (body !== undefined) {
             try {
@@ -1746,10 +1817,16 @@ function createTogetherClient({
             }
         }
         const controller = new AbortController();
+        activeHttpControllers.add(controller);
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         timer.unref?.();
         /** 发一跳。请求头在这里同步构造：logout 靠它在清掉本地状态之前就把 token 带出去。 */
         const send = async (request) => {
+            if (staleRequest()) throw cancelledRequest('server-changed', 'Server changed');
+            if (auth && state.token && !sessionBoundToServer()) {
+                dropUnboundSession();
+                throw cancelledRequest('server-changed', 'Sign in again');
+            }
             const headers = { Accept: 'application/json' };
             if (request.payload !== undefined) headers['Content-Type'] = 'application/json';
             if (auth && state.token) headers.Authorization = `Bearer ${state.token}`;
@@ -1765,6 +1842,10 @@ function createTogetherClient({
         try {
             let request = { method, path, payload };
             let response = await send(request);
+            if (staleRequest()) {
+                try { response.body?.cancel?.()?.catch?.(() => {}); } catch { /* 已取消 */ }
+                throw cancelledRequest('server-changed', 'Server changed');
+            }
             for (let hop = 0; REDIRECT_STATUSES.has(response.status); hop += 1) {
                 const location = response.headers.get('location');
                 try { response.body?.cancel?.()?.catch?.(() => {}); } catch { /* 释放连接失败不影响判断 */ }
@@ -1776,9 +1857,14 @@ function createTogetherClient({
                 // 只跟同源跳转：307 / 308 原样重发，301 / 302 / 303 按惯例改成不带正文的 GET。
                 request = next.keepBody ? { ...request, path: next.path } : { method: 'GET', path: next.path };
                 response = await send(request);
+                if (staleRequest()) {
+                    try { response.body?.cancel?.()?.catch?.(() => {}); } catch { /* 已取消 */ }
+                    throw cancelledRequest('server-changed', 'Server changed');
+                }
             }
             let text = '';
             try { text = await response.text(); } catch { text = ''; }
+            if (staleRequest()) throw cancelledRequest('server-changed', 'Server changed');
             let data = null;
             if (text) {
                 try { data = JSON.parse(text); } catch { data = null; }
@@ -1801,6 +1887,9 @@ function createTogetherClient({
             }
             return result;
         } catch (error) {
+            if (error?.code === 'server-changed' || staleRequest()) {
+                return { ok: false, error: 'server-changed', message: 'Server changed — sign in again' };
+            }
             const timedOut = error?.name === 'AbortError';
             return {
                 ok: false,
@@ -1809,13 +1898,18 @@ function createTogetherClient({
             };
         } finally {
             clearTimeout(timer);
+            activeHttpControllers.delete(controller);
         }
     };
 
     // ---------------------------------------------------------------- auth / session methods
 
-    const establishSession = async (token, user) => {
+    const establishSession = async (token, user, serverUrl = state.serverUrl) => {
+        const boundServerUrl = normalizeServerUrl(serverUrl);
+        if (!boundServerUrl || boundServerUrl !== state.serverUrl) return false;
+        const epoch = transportEpoch;
         state.token = String(token);
+        state.sessionServerUrl = boundServerUrl;
         state.user = isObject(user) ? user : null;
         state.friends = [];
         state.friendRequests = { incoming: [], outgoing: [] };
@@ -1836,16 +1930,34 @@ function createTogetherClient({
         dmCache.clear();
         lyricsCache.clear();
         lyricsChunks.clear();
-        await Promise.all([storageSet(KEYS.session, state.token), storageDelete(KEYS.lastRoom)]);
+        const sessionRecord = { token: state.token, serverUrl: boundServerUrl };
+        await Promise.all([
+            storageSet(KEYS.session, sessionRecord),
+            storageDelete(KEYS.lastRoom),
+        ]);
+        if (disposed || epoch !== transportEpoch || boundServerUrl !== state.serverUrl || !sessionBoundToServer()) {
+            // 如果这条会话记录在取消之后才落盘，且仍是本次写入的那条，就补删掉；不覆盖期间新建立的会话。
+            try {
+                const stored = await storageGet(KEYS.session);
+                if (isObject(stored) && stored.token === sessionRecord.token && stored.serverUrl === sessionRecord.serverUrl) {
+                    await storageDelete(KEYS.session);
+                }
+            } catch { /* 存储失败只记日志 */ }
+            return false;
+        }
+        requiresRelogin = false;
         wantConnection = true;
         announceSession(true, {}, true);
         emitRoomView();
         emitRemoteRoom();
         emitStatus();
         connectWs();
+        return true;
     };
 
     const resetToLoggedOut = async (reason) => {
+        transportEpoch += 1;
+        requiresRelogin = false;
         wantConnection = false;
         failAllWaiters(reason, '');
         failAllLyrics(reason, '');
@@ -1884,12 +1996,19 @@ function createTogetherClient({
         if (typeof p.nickname === 'string' && p.nickname.trim()) {
             body.nickname = p.nickname.trim().slice(0, LIMITS.NICKNAME_MAX);
         }
+        const requestEpoch = transportEpoch;
+        const requestServer = state.serverUrl;
         const result = await httpRequest('POST', '/api/register', { body, auth: false });
         if (!result.ok) return result;
+        if (requestEpoch !== transportEpoch || requestServer !== state.serverUrl) {
+            return { ok: false, error: 'server-changed', message: 'Server changed — sign in again' };
+        }
         if (typeof result.token !== 'string' || !result.token) {
             return { ok: false, error: 'invalid-response', message: 'Server did not return a token' };
         }
-        await establishSession(result.token, result.user);
+        if (!(await establishSession(result.token, result.user, requestServer))) {
+            return { ok: false, error: 'server-changed', message: 'Server changed — sign in again' };
+        }
         return { ok: true, user: state.user, status: status() };
     };
 
@@ -1901,12 +2020,19 @@ function createTogetherClient({
         if (!username || !password) {
             return { ok: false, error: 'invalid-arguments', message: 'Username and password are required' };
         }
+        const requestEpoch = transportEpoch;
+        const requestServer = state.serverUrl;
         const result = await httpRequest('POST', '/api/login', { body: { username, password }, auth: false });
         if (!result.ok) return result;
+        if (requestEpoch !== transportEpoch || requestServer !== state.serverUrl) {
+            return { ok: false, error: 'server-changed', message: 'Server changed — sign in again' };
+        }
         if (typeof result.token !== 'string' || !result.token) {
             return { ok: false, error: 'invalid-response', message: 'Server did not return a token' };
         }
-        await establishSession(result.token, result.user);
+        if (!(await establishSession(result.token, result.user, requestServer))) {
+            return { ok: false, error: 'server-changed', message: 'Server changed — sign in again' };
+        }
         return { ok: true, user: state.user, status: status() };
     };
 
@@ -2930,6 +3056,19 @@ function createTogetherClient({
 
     // ---------------------------------------------------------------- setServer
 
+    /** 切换地址前先暂停旧会话：取消在途请求、停掉重连并断开 WS、清掉内存里的旧 token / 缓存。 */
+    const pauseSessionForSwitch = () => {
+        transportEpoch += 1;
+        wantConnection = false;
+        abortActiveHttp();
+        failAllWaiters('server-changed', 'Server changed');
+        failAllLyrics('server-changed', 'Server changed');
+        disconnectWs();
+        clearSessionCaches();
+        state.connection.state = 'disconnected';
+        state.lastError = '';
+    };
+
     const setServer = async (payload) => {
         await ready;
         const raw = typeof payload === 'string' ? payload : (isObject(payload) ? payload.url : '');
@@ -2941,23 +3080,25 @@ function createTogetherClient({
         if (!parsed.secure && !parsed.loopback) return insecureServerUrlError();
         const normalized = parsed.url;
         const changed = normalized !== state.serverUrl;
-        state.serverUrl = normalized;
-        if (changed) serverUpgrade = null;
-        await storageSet(KEYS.server, normalized);
         if (!changed) {
-            state.lastError = '';
-            if (state.token && wantConnection && (!ws || (!ws.isOpen() && ws.getState() !== 'connecting'))) connectWs();
+            if (state.token && !sessionBoundToServer()) {
+                dropUnboundSession();
+            } else {
+                state.lastError = '';
+            }
+            await storageSet(KEYS.server, normalized);
+            if (state.token && wantConnection && sessionBoundToServer()
+                && (!ws || (!ws.isOpen() && ws.getState() !== 'connecting'))) connectWs();
             emitStatus();
             return { ok: true, status: status() };
         }
         const hadSession = Boolean(state.token || state.user || state.room);
-        wantConnection = false;
-        failAllWaiters('server-changed', 'Server changed');
-        failAllLyrics('server-changed', 'Server changed');
-        disconnectWs();
-        clearSessionCaches();
-        state.connection.state = 'disconnected';
-        state.lastError = '';
+        // 先暂停旧会话的请求与重连，再写入新地址；旧会话记录带了原服务器地址，
+        // 即使后面的删除失败或中途退出，重启时也会因地址不匹配而被拒绝。
+        pauseSessionForSwitch();
+        state.serverUrl = normalized;
+        serverUpgrade = null;
+        await storageSet(KEYS.server, normalized);
         await Promise.all([storageDelete(KEYS.session), storageDelete(KEYS.lastRoom)]);
         emitRoomView();
         emitRemoteRoom();
@@ -3006,15 +3147,30 @@ function createTogetherClient({
             } else {
                 // 已保存的旧地址也要过闸：能解析但不是 HTTPS、也不是回环主机的明文地址，升级后再用。
                 const legacy = parseServerUrl(storedServer);
-                if (legacy) await upgradeLegacyServer(legacy, storedConsent);
+                if (legacy) {
+                    await upgradeLegacyServer(legacy, storedConsent);
+                    if (disposed) return;
+                }
             }
         }
-        if (typeof storedSession === 'string' && storedSession) {
-            state.token = storedSession;
-        } else if (isObject(storedSession) && typeof storedSession.token === 'string' && storedSession.token) {
-            state.token = storedSession.token;
+        const storedRecord = parseStoredSessionRecord(storedSession);
+        const hasStoredSession = storedSession !== null && storedSession !== undefined && storedSession !== '';
+        let sessionRejected = false;
+        if (storedRecord && storedRecord.serverUrl === state.serverUrl) {
+            state.token = storedRecord.token;
+            state.sessionServerUrl = storedRecord.serverUrl;
+        } else if (hasStoredSession) {
+            // 旧版裸 token 或绑定到别的服务器的会话都无法确认来源，不能拿来向当前服务器认证。
+            sessionRejected = true;
+            requiresRelogin = true;
+            state.lastError = 'server-changed';
+            log?.warn?.('[together] discarding saved session for an unknown or mismatched server');
         }
-        if (isObject(storedLastRoom) && typeof storedLastRoom.code === 'string' && isValidRoomCode(storedLastRoom.code)) {
+        if (sessionRejected) {
+            await Promise.all([storageDelete(KEYS.session), storageDelete(KEYS.lastRoom)]);
+            if (disposed) return;
+        }
+        if (!sessionRejected && isObject(storedLastRoom) && typeof storedLastRoom.code === 'string' && isValidRoomCode(storedLastRoom.code)) {
             state.lastRoom = {
                 roomId: String(storedLastRoom.roomId || ''),
                 code: storedLastRoom.code,
@@ -3025,14 +3181,14 @@ function createTogetherClient({
         if (typeof storedSound === 'boolean') state.settings.soundEnabled = storedSound;
         const offset = Number(storedOffset);
         if (Number.isFinite(offset)) state.settings.offsetSeconds = clampOffset(offset);
-        if (state.token) wantConnection = true;
+        if (state.token && sessionBoundToServer()) wantConnection = true;
     };
 
     const bootstrapSession = async () => {
-        if (disposed || !state.token) return;
+        if (disposed || !state.token || !sessionBoundToServer()) return;
         try {
             const result = await httpRequest('GET', '/api/me', { auth: true });
-            if (disposed) return;
+            if (disposed || !state.token || !sessionBoundToServer()) return;
             if (result.ok && isObject(result.user)) {
                 state.user = result.user;
                 state.lastError = '';
@@ -3042,7 +3198,7 @@ function createTogetherClient({
         } catch (error) {
             log?.warn?.('[together] could not verify the saved session', error);
         }
-        if (disposed || !state.token || !wantConnection) return;
+        if (disposed || !state.token || !wantConnection || !sessionBoundToServer()) return;
         connectWs();
     };
 
@@ -3057,6 +3213,8 @@ function createTogetherClient({
     const dispose = () => {
         if (disposed) return;
         disposed = true;
+        transportEpoch += 1;
+        abortActiveHttp();
         wantConnection = false;
         if (reconnectTimer) {
             clearTimeout(reconnectTimer);
