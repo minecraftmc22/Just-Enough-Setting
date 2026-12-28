@@ -1,9 +1,9 @@
 /*
- * main 入口：手机遥控服务器与「一起听」客户端。
+ * main 入口：手机遥控服务器、歌词 WebSocket 服务器与「一起听」客户端。
  *
  * 这一层是跑在 Electron 主进程里的 Node：手机遥控要 listen 端口、开 UDP 发现与 WebSocket，
- * 一起听要连用户的 Canopy-Server；渲染侧做不到的正是这些。Steam 的「正在玩」已在 1.10.0
- * 拆到附属模组 Just-Enough-Setting Steam，这里不含 Steam 代码。
+ * 歌词 WebSocket 要监听本机端口并广播当前歌词，一起听要连用户的 Canopy-Server；渲染侧做不到的
+ * 正是这些。Steam 的「正在玩」已在 1.10.0 拆到附属模组 Just-Enough-Setting Steam，这里不含 Steam 代码。
  */
 
 'use strict';
@@ -89,6 +89,46 @@ module.exports = function activate(api) {
   /** 通知渲染侧开始/停止采集（Folium 1.7+ 才有 rpc.send；老宿主下 bridge 不启动）。 */
   const notifyBridge = (active) => {
     if (typeof api.rpc.send === 'function') api.rpc.send('remote.active', { active });
+  };
+
+  // ---------------------------------------------------------------- 歌词 WebSocket
+  //
+  // 与手机遥控独立的命名空间（lyricWs.*），独立端口与开关；只监听 127.0.0.1。
+  // 歌词内容由渲染侧的 lyric-ws/bridge.mjs 整理后经 lyricWs.payloads 推来，这里只负责广播。
+  let lyricWs = null;
+  let lyricWsModule = null;
+  let lyricWsLoadFailure = '';
+  try {
+    // eslint-disable-next-line global-require, import/no-dynamic-require
+    lyricWsModule = require(path.join(__dirname, 'lyric-ws', 'server.cjs'));
+    lyricWs = lyricWsModule.createLyricWsServer({ api, log });
+  } catch (error) {
+    lyricWsLoadFailure = error?.message || String(error);
+    log?.error?.('[lyric-ws] the server could not be loaded', error);
+  }
+
+  const createLyricWsUnavailable = (reason) => ({
+    available: false,
+    reason: String(reason || 'unknown'),
+    enabled: false,
+    running: false,
+    port: 0,
+    actualPort: 0,
+    host: '127.0.0.1',
+    url: '',
+    clients: { total: 0, line: 0, word: 0 },
+  });
+  const lyricWsStatus = () => (lyricWs ? lyricWs.status() : createLyricWsUnavailable(lyricWsLoadFailure));
+  const lyricWsReady = lyricWs ? lyricWs.ready : Promise.resolve();
+  const notifyLyricWs = (active) => {
+    if (typeof api.rpc.send === 'function') api.rpc.send('lyricWs.active', { active });
+  };
+  /** 所有会启停 / 改端口的操作串行执行，避免快速连点把 start/stop 交错。 */
+  let lyricWsOps = Promise.resolve();
+  const runLyricWsOp = (task) => {
+    const next = lyricWsOps.then(task, task);
+    lyricWsOps = next.catch(() => {});
+    return next;
   };
 
   // 状态采集：渲染侧经 rpc.call 推来的 state / position / lyrics 交给服务器广播。
@@ -239,6 +279,75 @@ module.exports = function activate(api) {
       return { ok: false, error: 'internal' };
     }
   });
+
+  // 歌词 WebSocket：状态、开关、端口与渲染侧送来的当前歌词。
+  api.rpc.handle('lyricWs.payloads', (payload) => ({ ok: Boolean(lyricWs?.ingest(payload)) }));
+  api.rpc.handle('lyricWs.status', async () => { await lyricWsReady; return lyricWsStatus(); });
+  api.rpc.handle('lyricWs.setEnabled', (value) => runLyricWsOp(async () => {
+    if (!lyricWs) return { ok: false, error: 'unavailable', status: createLyricWsUnavailable(lyricWsLoadFailure) };
+    await lyricWsReady;
+    if (disposed) return { ok: false, error: 'unavailable', status: lyricWsStatus() };
+    if (typeof value !== 'boolean') {
+      return { ok: false, error: 'invalid-value', status: lyricWs.status() };
+    }
+    lyricWs.setEnabled(value);
+    if (lyricWs.enabled) {
+      try {
+        await lyricWs.start();
+        if (disposed) {
+          lyricWs.stop();
+          notifyLyricWs(false);
+          return { ok: false, error: 'unavailable', status: lyricWsStatus() };
+        }
+        notifyLyricWs(true);
+        return { ok: true, status: lyricWs.status() };
+      } catch (error) {
+        notifyLyricWs(false);
+        return { ok: false, error: error?.message || String(error), status: lyricWs.status() };
+      }
+    }
+    lyricWs.stop();
+    notifyLyricWs(false);
+    return { ok: true, status: lyricWs.status() };
+  }));
+  api.rpc.handle('lyricWs.setPort', (value) => runLyricWsOp(async () => {
+    if (!lyricWs) return { ok: false, error: 'unavailable', status: createLyricWsUnavailable(lyricWsLoadFailure) };
+    await lyricWsReady;
+    if (disposed) return { ok: false, error: 'unavailable', status: lyricWsStatus() };
+    const port = lyricWsModule?.normalizePort ? lyricWsModule.normalizePort(value) : null;
+    if (port === null) {
+      return { ok: false, error: 'invalid-port', status: lyricWs.status() };
+    }
+    const wasRunning = lyricWs.status().running;
+    if (wasRunning) {
+      notifyLyricWs(false);
+      lyricWs.stop();
+    }
+    const saved = lyricWs.setPort(port);
+    // enabled 为真就说明用户仍希望服务开着：之前因端口失败没跑起来，换端口后也要重试启动。
+    if (lyricWs.enabled) {
+      try {
+        await lyricWs.start();
+        if (disposed) {
+          lyricWs.stop();
+          notifyLyricWs(false);
+          return { ok: false, port: saved, error: 'unavailable', status: lyricWsStatus() };
+        }
+        notifyLyricWs(true);
+        return { ok: true, port: saved, status: lyricWs.status() };
+      } catch (error) {
+        notifyLyricWs(false);
+        return {
+          ok: false,
+          port: saved,
+          restartFailed: true,
+          error: error?.message || String(error),
+          status: lyricWs.status(),
+        };
+      }
+    }
+    return { ok: true, port: saved, status: lyricWs.status() };
+  }));
 
   // ---------------------------------------------------------------- 一起听
   //
@@ -409,6 +518,13 @@ module.exports = function activate(api) {
     } catch (error) {
       log?.warn?.('could not shut the remote server down', error);
     }
+    // 歌词 WebSocket 同样要释放端口并通知渲染侧停止采集。
+    try {
+      lyricWs?.stop();
+      notifyLyricWs(false);
+    } catch (error) {
+      log?.warn?.('[lyric-ws] could not shut the server down', error);
+    }
   };
 
   if (typeof api.onDispose === 'function') api.onDispose(shutdown);
@@ -430,6 +546,25 @@ module.exports = function activate(api) {
       notifyBridge(false);
     }
   })();
+
+  // 歌词 WebSocket 的开关同样持久化：上次开着就恢复监听，失败时保留 enabled 让面板显示原因。
+  void runLyricWsOp(async () => {
+    await lyricWsReady;
+    if (disposed || !lyricWs || !lyricWs.enabled) return;
+    try {
+      await lyricWs.start();
+      if (disposed) {
+        lyricWs.stop();
+        notifyLyricWs(false);
+        return;
+      }
+      notifyLyricWs(true);
+      log?.info?.('[lyric-ws] restored the enabled lyric WebSocket server');
+    } catch (error) {
+      log?.warn?.('[lyric-ws] could not restore the lyric WebSocket server', error);
+      notifyLyricWs(false);
+    }
+  });
 
   return shutdown;
 };

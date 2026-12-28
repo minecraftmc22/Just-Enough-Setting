@@ -232,15 +232,19 @@ export const createRemoteSection = ({ folium, t, toast }) => {
     onChange: () => { portDirty = true; },
     onEnter: () => { void applyPort(); },
   });
-  // 失焦且没提交：放弃草稿，回到电脑端的真值（不然会一直挂着一个没生效的数字）。
-  portInput.input.addEventListener('blur', () => {
-    portDirty = false;
-    void refresh();
-  });
-
   const setPortButton = createButton({
     label: t('remote.setPort'),
     onClick: () => { void applyPort(); },
+  });
+  // 点击按钮时不要抢走输入框焦点：浏览器默认在 mousedown 就让输入框失焦，
+  // 失焦回调会立刻回填旧端口，接着 click 读到的就是旧值（表现为「只能输入完按回车」）。
+  setPortButton.addEventListener('mousedown', (event) => event.preventDefault());
+  // 失焦且没提交：放弃草稿，回到电脑端的真值（不然会一直挂着一个没生效的数字）。
+  // 焦点明确转给「设置端口」按钮时除外，交给按钮的 click 用当前输入值提交。
+  portInput.input.addEventListener('blur', (event) => {
+    if (event?.relatedTarget === setPortButton) return;
+    portDirty = false;
+    void refresh();
   });
 
   /** 提交端口：电脑端会按新端口原地重启（以前只停不起，开关亮着却连不上）。 */

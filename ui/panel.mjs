@@ -32,6 +32,7 @@ const { createDiagnosticsView } = await import(`./diagnostics.mjs${VERSION}`);
 const { createFragmentList } = await import(`./fragment-list.mjs${VERSION}`);
 const { getAddonRegistry } = await import(`../lib/addons.mjs${VERSION}`);
 const { createRemoteSection } = await import(`./remote-section.mjs${VERSION}`);
+const { createLyricWsSection } = await import(`../lyric-ws/section.mjs${VERSION}`);
 const { createTogetherSection } = await import(`./together-section.mjs${VERSION}`);
 const { createDevicesSection } = await import(`./devices.mjs${VERSION}`);
 const { createSectionNav } = await import(`./section-nav.mjs${VERSION}`);
@@ -183,6 +184,11 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
     cleanups.push(() => devicesSection.dispose());
     contentHost.append(devicesSection.root);
   }
+
+  // 歌词 WebSocket：开关 / 端口 / 实时预览 / 协议说明。分栏形态单独成栏，平铺形态排在手机端之后。
+  const lyricWsSection = createLyricWsSection({ folium, controller, t, toast });
+  cleanups.push(() => lyricWsSection.dispose());
+  if (paged) contentHost.append(lyricWsSection.root);
 
   // ---------------------------------------------------------------- 接管同意
   //
@@ -363,6 +369,7 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
   phoneSwitches.forEach((item) => phoneSection.body.append(item.root));
   PHONE_TARGETS.forEach((target) => phoneSection.body.append(createTargetBlock(target)));
   contentHost.append(phoneSection.root);
+  if (!paged) contentHost.append(lyricWsSection.root);
 
   // ---------------------------------------------------------------- 附加组件
   // 配套模组（例如 Just-Enough-Setting Steam）经附加组件注册表（lib/addons.mjs）往 JES 的设置里
@@ -624,6 +631,7 @@ export const createPanelMount = ({ folium, controller, variant = 'section' }) =>
         ? [{ id: 'together', label: t('category.together'), nodes: [togetherSection.root] }]
         : []),
       { id: 'remote', label: t('category.remote'), nodes: [remoteSection.root] },
+      { id: 'lyricWs', label: t('category.lyricWs'), nodes: [lyricWsSection.root] },
       { id: 'options', label: t('category.options'), nodes: [consentSection.root, switchesSection.root, syncSection.root] },
       { id: 'layout', label: t('category.layout'), nodes: [smtcSection.root, pageTitleSection.root, phoneSection.root] },
       // 附加组件排在「编排」与「其他」之间（原来 Steam 分栏的位置）。

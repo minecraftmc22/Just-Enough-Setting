@@ -38,6 +38,7 @@ const { createPanelMount } = await import(`./ui/panel.mjs${VERSION}`);
 const { createDiagnosticsStageMount } = await import(`./ui/diagnostics.mjs${VERSION}`);
 const { copyText } = await import(`./ui/dom.mjs${VERSION}`);
 const { createRemoteBridge } = await import(`./lib/remote-bridge.mjs${VERSION}`);
+const { createLyricWsBridge } = await import(`./lyric-ws/bridge.mjs${VERSION}`);
 const { getTogetherBridge, disposeTogetherBridge } = await import(`./lib/together-bridge.mjs${VERSION}`);
 
 /** 探针 / HUD 那个 stage 层的本地 id。 */
@@ -58,6 +59,7 @@ export default function activate(folium) {
   let controller = null;
   let panelMount = null;
   let remoteBridge = null;
+  let lyricWsBridge = null;
   let togetherBridge = null;
   // 手机端「主题跟随」：主题色的权威来源是宿主的全局 theme.changed 事件（Folium 契约），
   // 它不依赖 JES 面板是否开着——用户配对后关掉 JES 页面，CSS 变量那套就读不到了。
@@ -286,6 +288,59 @@ export default function activate(folium) {
     run: () => ({ message: controller.describeStatus() }),
   });
 
+  commands.register({
+    id: 'toggle-lyric-ws',
+    label: { 'zh-CN': '开关歌词 WebSocket', en: 'Toggle lyric WebSocket' },
+    description: { 'zh-CN': '打开或关闭只监听本机的歌词 WebSocket 服务。', en: 'Turn the local-only lyric WebSocket server on or off.' },
+    keywords: ['lyric', 'websocket', 'ws', '歌词', '歌词接口', 'obs', 'overlay', '预览'],
+    run: async () => {
+      try {
+        const status = await folium.rpc.call('lyricWs.status');
+        const next = !status?.enabled;
+        const result = await folium.rpc.call('lyricWs.setEnabled', next);
+        if (result?.ok) {
+          const url = result.status?.running ? result.status.url : '';
+          return { message: `${t()(next ? 'message.lyricWsEnabled' : 'message.lyricWsDisabled')}${url ? ` · ${url}` : ''}` };
+        }
+        return { message: `${t()('message.lyricWsFailed')}: ${result?.error || ''}` };
+      } catch (error) {
+        return { message: `${t()('message.lyricWsFailed')}: ${error?.message || error}` };
+      }
+    },
+  });
+
+  commands.register({
+    id: 'set-lyric-ws-port',
+    label: { 'zh-CN': '设置歌词 WebSocket 端口', en: 'Set lyric WebSocket port' },
+    description: { 'zh-CN': '改用新的本机监听端口；服务开着时会按新端口重启。', en: 'Use a new local listening port; restarts the server when it is on.' },
+    keywords: ['lyric', 'websocket', 'ws', 'port', '歌词', '端口'],
+    params: [{
+      key: 'port',
+      type: 'number',
+      label: { 'zh-CN': '端口', en: 'Port' },
+      min: 0,
+      max: 65535,
+      step: 1,
+      defaultValue: 8765,
+    }],
+    run: async ({ values }) => {
+      const port = Number(values.port);
+      if (!Number.isInteger(port) || port < 0 || port > 65535) {
+        return { message: t()('lyricWs.portInvalid') };
+      }
+      try {
+        const result = await folium.rpc.call('lyricWs.setPort', port);
+        if (result?.ok) {
+          const shown = result.status?.running ? result.status.actualPort : result.port;
+          return { message: t()('message.lyricWsPortSet', { port: shown }) };
+        }
+        return { message: `${t()('lyricWs.portFailed')}: ${result?.error || ''}` };
+      } catch (error) {
+        return { message: `${t()('lyricWs.portFailed')}: ${error?.message || error}` };
+      }
+    },
+  });
+
   // 手机遥控桥：main 侧服务器启动后经 rpc.send('remote.active') 通知，
   // 这里才真正开始采集播放状态；关掉服务器或模组停用时停止。
   // 老宿主没有 rpc.on 时 bridge 收不到通知，也不会打扰用户——只是遥控不可用。
@@ -342,6 +397,28 @@ export default function activate(folium) {
     }
   })();
 
+  // 歌词 WebSocket 桥：服务运行时把当前歌词按逐行 / 逐词推给主进程广播；关掉即停止采集。
+  lyricWsBridge = createLyricWsBridge({ folium, controller, log: folium.log });
+  let lyricWsActiveOff = null;
+  try {
+    if (typeof folium.rpc?.on === 'function') {
+      lyricWsActiveOff = folium.rpc.on('lyricWs.active', (payload) => {
+        if (payload?.active) lyricWsBridge.start();
+        else lyricWsBridge.stop();
+      });
+    }
+  } catch (error) {
+    folium.log.warn('[lyric-ws] active listener unavailable', error);
+  }
+  void (async () => {
+    try {
+      const status = await folium.rpc.call('lyricWs.status');
+      if (status && status.running && !lyricWsBridge.running) lyricWsBridge.start();
+    } catch {
+      // 老宿主没有这个 rpc：和遥控一样只靠 lyricWs.active 通知。
+    }
+  })();
+
   // 一起听渲染桥：与面板共用同一个模块级单例；监听 together.event、读播放状态并做同步。
   // 老宿主没有 rpc.on / omni 时桥内部自己降级，这里只保证创建失败不拖垮整个模组。
   try {
@@ -355,7 +432,9 @@ export default function activate(folium) {
 
   return () => {
     try { activeOff?.(); } catch { /* noop */ }
+    try { lyricWsActiveOff?.(); } catch { /* noop */ }
     try { disposeTogetherBridge(); } catch { /* noop */ }
+    lyricWsBridge?.dispose();
     remoteBridge?.dispose();
     controller.dispose();
   };
