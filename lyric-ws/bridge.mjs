@@ -8,6 +8,24 @@ const VERSION = new URL(import.meta.url).search;
 const { buildLyricPayload } = await import(`./protocol.mjs${VERSION}`);
 
 export const createLyricWsBridge = ({ folium, controller, log = null }) => {
+  const coverCache = new Map();
+  const COVER_CACHE_LIMIT = 120;
+  const readCoverUrl = (song) => {
+    if (!song || typeof song !== 'object') return '';
+    if (typeof song.coverUrl === 'string' && song.coverUrl) return song.coverUrl;
+    if (typeof song.cover === 'string' && song.cover) return song.cover;
+    if (typeof folium?.omni?.describeSong !== 'function') return '';
+    const key = String(song.ref || `${song.source || ''}:${song.id || ''}:${song.title || ''}`);
+    if (coverCache.has(key)) return coverCache.get(key) || '';
+    let url = '';
+    try {
+      const details = folium.omni.describeSong(song);
+      if (details && typeof details.coverUrl === 'string') url = details.coverUrl;
+    } catch { /* 宿主查询封面失败时忽略,不影响歌词推送 */ }
+    coverCache.set(key, url);
+    if (coverCache.size > COVER_CACHE_LIMIT) coverCache.delete(coverCache.keys().next().value);
+    return url;
+  };
   let running = false;
   let disposed = false;
   let unsubscribe = null;
@@ -41,6 +59,10 @@ export const createLyricWsBridge = ({ folium, controller, log = null }) => {
       }
     } catch (error) {
       log?.warn?.('[lyric-ws] playback state unavailable', error);
+    }
+    const coverUrl = readCoverUrl(snapshot.song);
+    if (coverUrl && snapshot.song && typeof snapshot.song === 'object') {
+      snapshot = { ...snapshot, song: { ...snapshot.song, coverUrl } };
     }
     return {
       line: buildLyricPayload(snapshot, 'line'),

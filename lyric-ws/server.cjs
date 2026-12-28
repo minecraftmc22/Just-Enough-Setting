@@ -6,8 +6,8 @@
 //   - 请求：{"type":"subscribe","mode":"line"|"word"}  设置订阅并立即回一份当前歌词，之后有变化就推
 //           {"type":"get","mode":"line"|"word"}        只回一份当前歌词
 //           {"type":"unsubscribe"}                      取消订阅
-//   - 回复：{"type":"lyric","mode":"line"|"word",song:{...},state,position,duration,lineCount,line:{...}}
-//           word 模式另含 word / words / revealedWords / wordCount。
+//   - 回复：{"type":"lyric","mode":"line"|"word",song:{id,title,artist,album,coverUrl},state,position,duration,lineCount,
+//            line:{...},previousLine,nextLine}；word 模式另含 word / words / revealedWords / wordCount。
 //
 // 歌词内容由渲染侧（lyric-ws/bridge.mjs + protocol.mjs）整理后经 rpc 送来；这里只做去重广播。
 // 没有鉴权也没有 TLS，所以固定只绑回环地址；另外校验浏览器 Origin，只接受本地脚本、本机页面

@@ -56,9 +56,16 @@ export const buildLyricSnapshot = (snapshot) => {
       title: String(source.song.title ?? ''),
       artist: String(source.song.artist ?? ''),
       album: String(source.song.album ?? ''),
+      coverUrl: String(source.song.coverUrl ?? source.song.cover ?? ''),
     }
     : null;
   const line = lineSnapshot(source.line, lineIndex);
+  const neighbor = (offset) => {
+    if (!Number.isInteger(lineIndex) || lineIndex < 0) return null;
+    const target = lineIndex + offset;
+    if (target < 0 || target >= lines.length) return null;
+    return lineSnapshot(lines[target], target);
+  };
 
   return {
     song,
@@ -68,8 +75,20 @@ export const buildLyricSnapshot = (snapshot) => {
     lineCount: Math.max(0, Math.trunc(finite(source.lineCount))),
     revealedWords: Math.max(0, Math.trunc(finite(source.revealedWords))),
     line,
+    previousLine: neighbor(-1),
+    nextLine: neighbor(1),
   };
 };
+
+const linePayload = (line) => (line
+  ? {
+    index: line.index,
+    text: line.text,
+    translation: line.translation,
+    startTime: line.startTime,
+    endTime: line.endTime,
+  }
+  : null);
 
 /**
  * 生成一条 WS 消息。
@@ -88,15 +107,9 @@ export const buildLyricPayload = (snapshot, mode) => {
     position: current.position,
     duration: current.duration,
     lineCount: current.lineCount,
-    line: current.line
-      ? {
-        index: current.line.index,
-        text: current.line.text,
-        translation: current.line.translation,
-        startTime: current.line.startTime,
-        endTime: current.line.endTime,
-      }
-      : null,
+    line: linePayload(current.line),
+    previousLine: linePayload(current.previousLine),
+    nextLine: linePayload(current.nextLine),
   };
   if (mode !== 'word') return payload;
 
