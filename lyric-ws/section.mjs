@@ -23,6 +23,8 @@ const createDefaultStatus = () => ({
   actualPort: 0,
   host: '127.0.0.1',
   url: '',
+  token: '',
+  connectUrl: '',
   clients: { total: 0, line: 0, word: 0 },
 });
 
@@ -35,6 +37,8 @@ const normalizeStatus = (value, previous) => ({
   actualPort: Number(value.actualPort) || 0,
   host: String(value.host || '127.0.0.1'),
   url: String(value.url || ''),
+  token: String(value.token || ''),
+  connectUrl: String(value.connectUrl || ''),
   clients: {
     total: Number(value.clients?.total) || 0,
     line: Number(value.clients?.line) || 0,
@@ -108,7 +112,7 @@ export const createLyricWsSection = ({ folium, controller, t, toast }) => {
   const copyButton = createButton({
     label: t('lyricWs.copyAddress'),
     onClick: async () => {
-      const url = status.running ? (status.url || '') : '';
+      const url = status.running ? (status.connectUrl || status.url || '') : '';
       if (!url) {
         toast(t('lyricWs.notRunning'), 'error');
         return;
@@ -303,7 +307,7 @@ export const createLyricWsSection = ({ folium, controller, t, toast }) => {
     stateText.style.color = color;
     enableSwitch.setChecked(Boolean(status.enabled));
 
-    const url = running ? (status.url || '') : '';
+    const url = running ? (status.connectUrl || status.url || '') : '';
     setText(addressText, url || '—');
     copyButton.disabled = !url;
     copyButton.style.opacity = url ? '1' : '0.45';

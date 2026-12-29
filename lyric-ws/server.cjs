@@ -2,7 +2,7 @@
 // 歌词 WebSocket 服务（跑在 Electron 主进程）：只监听本机 127.0.0.1，端口可配置并持久化。
 //
 // 协议：
-//   - 连接：ws://127.0.0.1:<port>/（也可带 ?mode=line 或 ?mode=word 自动订阅）
+//   - 连接：ws://127.0.0.1:<port>/?token=<面板里的令牌>（可再加 mode=line / mode=word 自动订阅）
 //   - 请求：{"type":"subscribe","mode":"line"|"word"}  设置订阅并立即回一份当前歌词，之后有变化就推
 //           {"type":"get","mode":"line"|"word"}        只回一份当前歌词
 //           {"type":"unsubscribe"}                      取消订阅
@@ -10,11 +10,13 @@
 //            line:{...},previousLine,nextLine}；word 模式另含 word / words / revealedWords / wordCount。
 //
 // 歌词内容由渲染侧（lyric-ws/bridge.mjs + protocol.mjs）整理后经 rpc 送来；这里只做去重广播。
-// 没有鉴权也没有 TLS，所以固定只绑回环地址；另外校验浏览器 Origin，只接受本地脚本、本机页面
-// 与 file:// / opaque 页面，避免任意网页用 WebSocket 读走当前歌词。
+// 只监听 127.0.0.1；没有 Origin 头的原生客户端（本地脚本 / App）直接放行，任何浏览器来源
+// （包括字面值 Origin: null 的 file:// / opaque 页面和非本机网页）都必须带用户从面板取得的令牌，
+// 校验通过前不发送首帧或歌词。
 
 'use strict';
 
+const crypto = require('node:crypto');
 const http = require('node:http');
 const ws = require('../remote/ws.cjs');
 
@@ -23,6 +25,7 @@ const HOST = '127.0.0.1';
 const STORAGE_KEYS = Object.freeze({
   enabled: 'lyricWs.enabled.v1',
   port: 'lyricWs.port.v1',
+  token: 'lyricWs.token.v1',
 });
 const MODES = Object.freeze(['line', 'word']);
 const MAX_REQUEST_BYTES = 64 * 1024;
@@ -47,24 +50,13 @@ const normalizePort = (value) => {
   return null;
 };
 
-/** 浏览器 Origin：本地脚本没有 Origin 一律放行；只拦非本机网页。 */
-const isLocalOrigin = (raw) => {
-  if (raw === undefined || raw === null || raw === '') return true;
-  const text = String(raw).trim();
-  if (!text || text.toLowerCase() === 'null') return true;
-  try {
-    const parsed = new URL(text);
-    if (parsed.protocol === 'file:') return true;
-    if (!['http:', 'https:', 'ws:', 'wss:', 'app:', 'tauri:'].includes(parsed.protocol)) return false;
-    const host = parsed.hostname.toLowerCase();
-    return host === 'localhost'
-      || host === '127.0.0.1'
-      || host === '::1'
-      || host === '[::1]'
-      || host.endsWith('.localhost');
-  } catch {
-    return false;
-  }
+const newToken = () => crypto.randomBytes(32).toString('hex');
+const validStoredToken = (value) => (typeof value === 'string' && /^[a-f0-9]{32,128}$/i.test(value) ? value : '');
+const tokenMatches = (candidate, expected) => {
+  if (typeof candidate !== 'string' || typeof expected !== 'string' || !candidate || !expected) return false;
+  const left = Buffer.from(candidate, 'utf8');
+  const right = Buffer.from(expected, 'utf8');
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
 };
 
 const emptyPayload = (mode) => (mode === 'word'
@@ -155,6 +147,7 @@ function createLyricWsServer({ api = null, log = null } = {}) {
 
   let enabled = false;
   let port = DEFAULT_PORT;
+  let token = newToken();
   let server = null;
   let wsServer = null;
   let startError = '';
@@ -178,12 +171,18 @@ function createLyricWsServer({ api = null, log = null } = {}) {
     });
   };
 
-  const ready = Promise.all([readStored(STORAGE_KEYS.enabled), readStored(STORAGE_KEYS.port)])
-    .then(([storedEnabled, storedPort]) => {
-      enabled = storedEnabled === true;
-      const stored = normalizePort(storedPort);
-      if (stored !== null) port = stored;
-    });
+  const ready = Promise.all([
+    readStored(STORAGE_KEYS.enabled),
+    readStored(STORAGE_KEYS.port),
+    readStored(STORAGE_KEYS.token),
+  ]).then(([storedEnabled, storedPort, storedToken]) => {
+    enabled = storedEnabled === true;
+    const stored = normalizePort(storedPort);
+    if (stored !== null) port = stored;
+    const valid = validStoredToken(storedToken);
+    if (valid) token = valid;
+    else if (storage && typeof storage.set === 'function') persist(STORAGE_KEYS.token, token);
+  });
 
   const clientCounts = () => {
     const counts = { total: 0, line: 0, word: 0 };
@@ -199,6 +198,7 @@ function createLyricWsServer({ api = null, log = null } = {}) {
   const status = () => {
     const running = Boolean(server && server.listening);
     const actualPort = running ? Number(server.address()?.port) || 0 : 0;
+    const url = running && actualPort > 0 ? `ws://${HOST}:${actualPort}/` : '';
     return {
       available: true,
       reason: startError || '',
@@ -207,7 +207,9 @@ function createLyricWsServer({ api = null, log = null } = {}) {
       port,
       actualPort,
       host: HOST,
-      url: running && actualPort > 0 ? `ws://${HOST}:${actualPort}/` : '',
+      url,
+      token,
+      connectUrl: url ? `${url}?token=${encodeURIComponent(token)}` : '',
       clients: clientCounts(),
     };
   };
@@ -327,8 +329,18 @@ function createLyricWsServer({ api = null, log = null } = {}) {
     const nextWs = ws.attach(next, {
       log,
       onConnection: (client, req) => {
-        if (!isLocalOrigin(req.headers.origin)) {
-          client.send(JSON.stringify({ type: 'error', error: 'origin-not-allowed' }));
+        // 只有完全缺少 Origin 头才视为原生客户端；任何字符串（含 "null" / 本地网页 / 外部网页）
+        // 都按浏览器来源处理，必须先持有面板里的访问令牌，未授权前不发送任何歌词帧。
+        const hasBrowserOrigin = typeof req.headers.origin === 'string';
+        let url;
+        try {
+          url = new URL(req.url || '/', `http://${HOST}`);
+        } catch {
+          url = new URL('/', `http://${HOST}`);
+        }
+        const suppliedToken = url.searchParams.get('token') || '';
+        if (hasBrowserOrigin && !tokenMatches(suppliedToken, token)) {
+          client.send(JSON.stringify({ type: 'error', error: 'unauthorized' }));
           client.close();
           return;
         }
@@ -338,11 +350,8 @@ function createLyricWsServer({ api = null, log = null } = {}) {
           return;
         }
         client.meta.mode = null;
-        try {
-          const url = new URL(req.url || '/', `http://${HOST}`);
-          const queryMode = normalizeMode(url.searchParams.get('mode') || '');
-          if (queryMode) client.meta.mode = queryMode;
-        } catch { /* 忽略解析不了的 URL */ }
+        const queryMode = normalizeMode(url.searchParams.get('mode') || '');
+        if (queryMode) client.meta.mode = queryMode;
         client.onMessage((text) => handleClientMessage(client, text));
         if (client.meta.mode) sendCurrent(client, client.meta.mode);
       },
